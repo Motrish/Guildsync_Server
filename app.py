@@ -41,6 +41,19 @@ def valid(data):
             return False
         if any(not isinstance(e.get(k,""),str) or len(e.get(k,"")) > 10000 for k in ("description","eventType","inviteStatus")):
             return False
+        if "participantsComplete" in e and type(e["participantsComplete"]) is not bool:
+            return False
+        if "participants" in e:
+            roster = e["participants"]
+            if not isinstance(roster, list) or len(roster) > 1000:
+                return False
+            for p in roster:
+                if not isinstance(p, dict) or not isinstance(p.get("name"), str) or not 0 < len(p["name"]) <= 200:
+                    return False
+                if any(not isinstance(p.get(k,""),str) or len(p.get(k,"")) > 100 for k in ("class","className")):
+                    return False
+                if type(p.get("status")) is not int or type(p.get("level")) is not int:
+                    return False
     return True
 
 @app.post("/api/v1/sync/calendar")
@@ -70,6 +83,29 @@ def events():
 def health():
     return jsonify(status="ok")
 
+CLASS_COLORS = {"WARRIOR":"#C79C6E","PALADIN":"#F58CBA","HUNTER":"#ABD473","ROGUE":"#FFF569","PRIEST":"#FFFFFF","SHAMAN":"#0070DE","MAGE":"#69CCF0","WARLOCK":"#9482C9","DRUID":"#FF7D0A","DEATHKNIGHT":"#C41F3B","MONK":"#00FF96","DEMONHUNTER":"#A330C9","EVOKER":"#33937F"}
+STATUS = {0:"Eingeladen",1:"Verfügbar",2:"Abgelehnt",3:"Bestätigt",4:"Nicht dabei",5:"Ersatzbank",6:"Angemeldet",7:"Nicht angemeldet",8:"Unsicher"}
+STATUS_ORDER = [3,6,1,8,5,0,7,2,4,-1]
+
+@app.template_filter("roster_groups")
+def roster_groups(event):
+    roster = event.get("participants", [])
+    groups = {}
+    for p in roster:
+        status = p.get("status",-1)
+        if status not in STATUS:
+            status = -1
+        groups.setdefault(status, []).append(p)
+    return [(s, STATUS.get(s,"Unbekannt"), sorted(groups[s],key=lambda p:p["name"].casefold())) for s in STATUS_ORDER if s in groups]
+
+@app.template_filter("class_color")
+def class_color(value):
+    return CLASS_COLORS.get(value.upper(), "#a7b2c4") if isinstance(value,str) else "#a7b2c4"
+
+@app.template_filter("signed_count")
+def signed_count(event):
+    return sum(p.get("status") in (1,3,6) for p in event.get("participants",[]))
+
 PAGE = """<!doctype html>
 <html lang="de"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Guildsync · Gildenkalender</title>
@@ -83,6 +119,10 @@ h2{font-size:20px;margin-top:30px}small,.muted{color:#a7b2c4}
 article{border:1px solid #384353;border-radius:12px;background:#1b222e;padding:20px;overflow-wrap:anywhere}
 article h3{margin:10px 0;font-size:22px;color:#f1d29a}time{font-weight:600;color:#b9c9ed}
 p{white-space:pre-wrap;line-height:1.55}.empty{padding:30px;border:1px dashed #465164;border-radius:12px}
+.roster{border-top:1px solid #384353;margin-top:16px;padding-top:12px}
+.roster summary{cursor:pointer;font-weight:600}.group{margin-top:14px}.group h4{font-size:13px;margin:0 0 6px;color:#a7b2c4}
+.player{display:flex;justify-content:space-between;gap:8px;padding:5px 0;border-bottom:1px solid #303846;font-size:14px}
+.player b{font-weight:600}.status-3,.status-6,.status-1{color:#8bd5a0!important}.status-8,.status-5{color:#e7bd72!important}.status-2,.status-4{color:#ef9090!important}
 </style></head><body><header><b>Guildsync</b><span>WoW Forever</span></header>
 <main><h1>Gildenkalender</h1><div class="muted">Termine aus World of Warcraft · Uhrzeiten wie im Spielkalender</div>
 {% for s in snapshots %}
@@ -90,7 +130,16 @@ p{white-space:pre-wrap;line-height:1.55}.empty{padding:30px;border:1px dashed #4
 <p class="muted">Letzter Export: {{s.exportedAt|stamp}} · {{s.events|length}} Termine</p>
 <div class="grid">{% for e in s.events|sort(attribute='startTime') %}
 <article><time>{{e.startTime[8:10]}}.{{e.startTime[5:7]}}.{{e.startTime[:4]}} · {{e.startTime[11:16]}} Uhr</time>
-<h3>{{e.title}}</h3><small>{{e.eventType}}</small><p>{{e.description}}</p></article>
+<h3>{{e.title}}</h3><small>{{e.eventType}}</small><p>{{e.description}}</p>
+{% if e.participantsComplete and e.participants is defined %}
+<details class="roster" open><summary>{{e|signed_count}} Zusagen · {{e.participants|length}} Charaktere</summary>
+{% for status,label,players in e|roster_groups %}
+<section class="group"><h4 class="status-{{status}}">{{label}} · {{players|length}}</h4>
+{% for p in players %}<div class="player"><b style="color:{{p.get('class','')|class_color}}" title="{{p.get('className','')}}">{{p.name}}</b><small>{{label}}{% if p.level %} · Stufe {{p.level}}{% endif %}</small></div>{% endfor %}
+</section>{% else %}<p class="muted">Keine Teilnehmer vorhanden.</p>{% endfor %}
+</details>
+{% else %}<p class="muted roster">Teilnehmerliste noch nicht vollständig exportiert.</p>{% endif %}
+</article>
 {% else %}<div class="empty">Keine Termine im letzten Export.</div>{% endfor %}</div>
 {% else %}<p class="empty">Noch keine Kalenderdaten vorhanden. Starte den Export in WoW mit /gs sync.</p>{% endfor %}
 </main></body></html>"""
