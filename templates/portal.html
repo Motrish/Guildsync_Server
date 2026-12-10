@@ -12,7 +12,7 @@
 
 {% if view=='home' %}
 <section class="hero"><p class="eyebrow">DEIN GILDENKALENDER. ÜBERALL.</p><h1>Plane deinen nächsten <em>Raid.</em></h1><p>Entdecke Gilden, sieh die neuesten Termine und abonniere deinen WoW-Forever-Kalender.</p><a class="btn" href="{{url_for('portal.register') if not user else url_for('portal.dashboard')}}">Gilde verwalten</a></section>
-<div class="section-title"><h2>Öffentliche Gilden</h2><span class="muted">{{guilds|length}} Gilden</span></div>
+<form method="get" class="search"><input name="q" value="{{q}}" placeholder="Gilden suchen…" aria-label="Gilden suchen"><button>Suchen</button></form><div class="section-title"><h2>Öffentliche Gilden</h2><span class="muted">{{guilds|length}} Gilden</span></div>
 <div class="guild-grid">{% for g in guilds %}{{guild_card(g)}}{% else %}<div class="empty">Noch keine öffentlichen Gilden. Private Gilden findest du über deinen persönlichen Zugang.</div>{% endfor %}</div>
 
 {% elif view in ('login','register','setup') %}
@@ -27,6 +27,7 @@
 {% elif view=='account' %}
 <section class="form-card narrow"><h1>Mein Account</h1><p class="muted">{{user.username}}</p><form class="stack" method="post">{{hidden_csrf()}}<label>Aktuelles Passwort<input type="password" name="old" required autocomplete="current-password"></label><label>Neues Passwort<input type="password" name="password" minlength="12" maxlength="128" required autocomplete="new-password"></label><button>Passwort ändern</button></form></section>
 
+{% if feeds %}<section class="panel"><h2>Meine Kalenderabonnements</h2>{% for f in feeds %}<div class="manage-row"><div><strong>{{f.character}}</strong><div class="muted">{{f.name}}</div></div><form method="post" action="{{url_for('portal.personal_revoke')}}">{{hidden_csrf()}}<input type="hidden" name="id" value="{{f.digest}}"><button class="danger">Widerrufen</button></form></div>{% endfor %}</section>{% endif %}
 {% elif view=='dashboard' %}
 <div class="section-title"><div><p class="eyebrow">VERWALTUNG</p><h1>{{'Plattformverwaltung' if user.admin else 'Meine Gilden'}}</h1></div></div>
 <div class="dashboard-grid"><section class="panel"><h2>{{'Alle Gilden' if user.admin else 'Deine Gilden'}}</h2>
@@ -38,9 +39,11 @@
 {% elif view=='guild' %}
 <section class="hero guild-hero"><p class="eyebrow">{{guild.realm}} · GILDENKALENDER</p><h1>{{guild.name}}</h1><p>Alle Termine aus World of Warcraft Forever.</p><div class="actions">{% if manage %}<a class="btn" href="{{url_for('portal.settings',gid=guild.id)}}">Gildeneinstellungen</a>{% endif %}{% if guild.calendar and guild.visibility!='private' and guild.approved %}<a class="btn secondary" href="{{url_for('portal.public_feed',gid=guild.id)}}">Kalender abonnieren (.ics)</a>{% elif guild.calendar and guild.visibility=='private' %}<span class="muted">Private Kalenderlinks erhältst du vom Gildenleiter.</span>{% endif %}</div></section>
 {% if guild.calendar and guild.visibility!='private' and guild.approved %}<div class="notice">Kalender-Abonnement: Kopiere die Adresse des .ics-Links und füge sie in Google Kalender unter „Weitere Kalender → Per URL“ ein. Nicht als Datei importieren, wenn du automatische Updates möchtest.</div>{% endif %}
+{% if personal %}<section class="panel"><h2>Mein persönlicher Raidkalender</h2><form method="post" class="inline" action="{{url_for('portal.personal_create',gid=guild.id)}}">{{hidden_csrf()}}<label>Charaktername<input name="character" maxlength="200" required></label><button>Kalenderlink erstellen</button></form><p class="muted">Nur sichtbare Termine mit Zusage für den ausgewählten Charakter. Der Name ist ein Filter, keine verifizierte Charakterverknüpfung.</p></section>{% endif %}
 <div class="stats"><div><span>Termine</span><strong>{{data.events|length}}</strong></div><div><span>Letzter Export</span><strong class="stamp">{{data.exportedAt|stamp if data.exportedAt else 'Noch keiner'}}</strong></div><div><span>Realm</span><strong>{{guild.realm}}</strong></div></div>
 <div class="section-title"><h2>Gildenveranstaltungen</h2><span class="muted">Spielzeit · {{guild.timezone}}</span></div>
 <div class="event-grid">{% for e in data.events %}<article class="event-card"><div class="event-header"><div class="date-block"><strong>{{e.startTime[8:10]}}</strong><span>{{e.startTime[5:7]}}/{{e.startTime[:4]}}</span></div><div class="event-heading"><div class="eyebrow">{{e.startTime[11:16]}} UHR {% if e.hidden %} · VERBORGEN{% endif %}</div><h3>{{e.title}}</h3></div></div><div class="event-body">{% if e.description %}<p class="description">{{e.description}}</p>{% endif %}
+{% if e.participantsStale %}<p class="muted">Teilnehmerliste aus vorherigem Export.</p>{% endif %}
 {% if e.participantCount is defined %}<div class="event-stats"><span><strong>{{e.signedCount}}</strong> Zusagen</span><span><strong>{{e.participantCount}}</strong> Charaktere</span></div>{% endif %}
 {% if e.participantsComplete and e.participants is defined %}<details class="roster"><summary>Teilnehmer anzeigen</summary>{% if manage or guild.statuses %}{% for status,label,players in e|roster_groups %}<section class="roster-group"><h4 class="status-{{status}}">{{label}} · {{players|length}}</h4>{% for p in players %}<div class="player"><strong style="color:{{p.get('class','')|class_color}}">{{p.name}}</strong><small>{{p.get('className','')}}{% if p.level %} · Stufe {{p.level}}{% endif %}</small></div>{% endfor %}</section>{% endfor %}{% else %}{% for p in e.participants|sort(attribute='name') %}<div class="player"><strong style="color:{{p.get('class','')|class_color}}">{{p.name}}</strong><small>{{p.get('className','')}}{% if p.level %} · Stufe {{p.level}}{% endif %}</small></div>{% endfor %}{% endif %}</details>{% endif %}</div></article>{% else %}<div class="empty">Keine sichtbaren Termine vorhanden.</div>{% endfor %}</div>
 
@@ -56,7 +59,7 @@
 
 {% elif view=='key' %}
 <section class="form-card narrow"><p class="eyebrow">NEUER ZUGANG</p><h1>{{guild.name}}</h1><p>Der Key wird nur einmal angezeigt. Kopiere ihn jetzt.</p>
-{% if kind=='calendar' %}<label>Privater Kalenderlink<input readonly value="{{url_for('portal.private_feed',token=token,_external=True)}}"></label><p class="muted">Die Kalenderfunktion muss in den Gildeneinstellungen aktiviert sein. Der Link berechtigt ausschließlich zum Lesen des Kalenderfeeds.</p>{% else %}<label>{{'Upload-Key für den Windows-Client' if kind=='upload' else 'Lese-Key für registrierte Mitglieder'}}<input readonly value="{{token}}"></label>{% endif %}
+{% if kind in ('calendar','personal') %}<label>Privater Kalenderlink<input readonly value="{{url_for('portal.personal_feed' if kind=='personal' else 'portal.private_feed',token=token,_external=True)}}"></label><p class="muted">Die Kalenderfunktion muss in den Gildeneinstellungen aktiviert sein. Der Link berechtigt ausschließlich zum Lesen des Kalenderfeeds.</p>{% else %}<label>{{'Upload-Key für den Windows-Client' if kind=='upload' else 'Lese-Key für registrierte Mitglieder'}}<input readonly value="{{token}}"></label>{% endif %}
 <a class="btn" href="{{url_for('portal.settings',gid=guild.id)}}">Zurück zur Gildenverwaltung</a></section>
 {% endif %}
 </main><footer class="wrap">Guildsync · Community-Projekt für WoW Forever</footer></body></html>
