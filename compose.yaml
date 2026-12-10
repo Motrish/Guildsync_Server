@@ -5,7 +5,7 @@ services:
     ports:
       - "8080:8080"
     environment:
-      GUILDSYNC_TOKEN: ${GUILDSYNC_TOKEN:?Set GUILDSYNC_TOKEN in .env}
+      GUILDSYNC_TRUST_PROXY: ${GUILDSYNC_TRUST_PROXY:-0}
     volumes:
       - calendar:/data
 volumes:
