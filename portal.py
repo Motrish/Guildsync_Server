@@ -10,7 +10,8 @@ import time
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from flask import Blueprint, abort, flash, g, jsonify, redirect, render_template, request, session, url_for, Response
 from werkzeug.security import generate_password_hash, check_password_hash
-from recipes import clean_crafters, refresh_catalog, search_recipes
+from recipes import clean_crafters, refresh_catalog, search_recipes, PROFESSIONS
+from wow_assets import initialize as initialize_assets, install_assets, refresh_items, FALLBACK
 
 def install(app, connect, valid):
     bp = Blueprint("portal", __name__)
@@ -30,6 +31,7 @@ def install(app, connect, valid):
         CREATE TABLE IF NOT EXISTS personal_feeds (digest TEXT PRIMARY KEY, guild_id TEXT NOT NULL, user_id INTEGER NOT NULL, character TEXT NOT NULL, created INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS attempts (bucket TEXT PRIMARY KEY, start INTEGER NOT NULL, count INTEGER NOT NULL);
         """)
+        initialize_assets(db)
         db.execute("INSERT OR IGNORE INTO portal_config VALUES ('session_secret',?)",(secrets.token_hex(32),))
         for realm,name in db.execute("SELECT realm,guild FROM snapshots").fetchall():
             db.execute("INSERT OR IGNORE INTO guilds(id,realm,name) VALUES (?,?,?)",(secrets.token_urlsafe(15),realm,name))
@@ -243,12 +245,28 @@ def install(app, connect, valid):
         obj=guild(gid)
         if not can_view(obj) or not (owner(obj) or recipes_visible(obj)): abort(404)
         crafters=[json.loads(r["payload"]) for r in rows("SELECT payload FROM ginvite_crafters WHERE guild_id=?",(gid,))]
-        if crafters and not app.testing: refresh_catalog(connect)
+        if crafters and not app.testing:
+            refresh_catalog(connect)
+            refresh_items(connect)
         catalog=rows("SELECT spell,item,name,english,profession FROM recipe_catalog")
         q=request.args.get("q","").strip()[:150]
         prof=request.args.get("profession","")[:10]
         char=request.args.get("character","").strip()[:200]
-        found,profs=search_recipes(crafters,catalog,q,prof,char)
+        items={r["id"]:dict(r) for r in rows("SELECT * FROM item_catalog")}
+        found,profs=search_recipes(crafters,catalog,q,prof,char,items)
+        overview={}
+        for crafter in crafters:
+            for p in crafter["professions"]:
+                pid=p["professionId"]
+                entry=overview.setdefault(pid,dict(id=pid,name=PROFESSIONS.get(pid,("",p["name"]))[1],people=[],recipes=set()))
+                entry["people"].append(dict(name=crafter["name"],skill=p["skill"],maxSkill=p["maxSkill"],count=len(p["recipes"])))
+                entry["recipes"].update((r["spellId"],r["itemId"]) for r in p["recipes"])
+        for entry in overview.values():
+            entry["people"].sort(key=lambda p:(-p["skill"],p["name"].casefold()))
+            entry["count"]=len(entry["recipes"])
+        profession_overview=sorted(overview.values(),key=lambda p:p["name"].casefold())
+        selected=request.args.get("selected","")[:70]
+        selected_recipe=next((r for r in found if r["key"]==selected),None)
         # Character filter must not remove available profession choices.
         if char: _,profs=search_recipes(crafters,[],"","","")
         page=max(1,request.args.get("page",1,type=int))
@@ -256,7 +274,7 @@ def install(app, connect, valid):
         page=min(page,pages)
         total=len(found)
         resolved=sum(r["resolved"] for r in found)
-        return render_template("portal.html",view="recipes",guild=obj,recipes=found[(page-1)*50:page*50],professions=profs,q=q,profession=prof,character=char,page=page,pages=pages,total=total,resolved=resolved,crafter_count=len(crafters),show_recipes=True,manage=owner(obj),catalog_ready=bool(catalog))
+        return render_template("portal.html",view="recipes",guild=obj,recipes=found[(page-1)*50:page*50],professions=profs,q=q,profession=prof,character=char,page=page,pages=pages,total=total,resolved=resolved,crafter_count=len(crafters),show_recipes=True,manage=owner(obj),catalog_ready=bool(catalog),profession_overview=profession_overview,selected_recipe=selected_recipe,show_roster=bool(owner(obj) or roster_visible(obj)))
     @bp.post("/guild/<gid>/recipe-visibility")
     def recipe_settings(gid):
         manage(gid)
@@ -277,7 +295,7 @@ def install(app, connect, valid):
     def roster_page(gid):
         obj=guild(gid)
         if not can_view(obj) or not (owner(obj) or roster_visible(obj)): abort(404)
-        return render_template("portal.html",view="roster",guild=obj,roster=ginvite_roster(obj),manage=owner(obj),show_recipes=bool(owner(obj) or recipes_visible(obj)))
+        return render_template("portal.html",view="roster",guild=obj,roster=ginvite_roster(obj),manage=owner(obj),show_recipes=bool(owner(obj) or recipes_visible(obj)),show_roster=True)
     @bp.post("/guild/<gid>/roster-visibility")
     def roster_settings(gid):
         manage(gid)
@@ -486,6 +504,7 @@ def install(app, connect, valid):
         with connect() as db:
             db.execute("DELETE FROM personal_feeds WHERE digest=? AND user_id=?",(request.form.get("id",""),g.user["id"]))
         return redirect(url_for("portal.account"))
+    install_assets(app,connect)
     app.register_blueprint(bp)
     def create_setup_token():
         token=secrets.token_urlsafe(32)
