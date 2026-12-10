@@ -21,6 +21,7 @@ def install(app, connect, valid):
         CREATE TABLE IF NOT EXISTS guild_keys (id INTEGER PRIMARY KEY, guild_id TEXT NOT NULL REFERENCES guilds(id), digest TEXT UNIQUE NOT NULL, kind TEXT NOT NULL, label TEXT NOT NULL, created INTEGER NOT NULL, used INTEGER, revoked INTEGER NOT NULL DEFAULT 0);
         CREATE TABLE IF NOT EXISTS members (guild_id TEXT NOT NULL, user_id INTEGER NOT NULL, key_id INTEGER NOT NULL, PRIMARY KEY(guild_id,user_id));
         CREATE TABLE IF NOT EXISTS hidden_events (guild_id TEXT NOT NULL, event_id TEXT NOT NULL, PRIMARY KEY(guild_id,event_id));
+        CREATE TABLE IF NOT EXISTS personal_feeds (digest TEXT PRIMARY KEY, guild_id TEXT NOT NULL, user_id INTEGER NOT NULL, character TEXT NOT NULL, created INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS attempts (bucket TEXT PRIMARY KEY, start INTEGER NOT NULL, count INTEGER NOT NULL);
         """)
         db.execute("INSERT OR IGNORE INTO portal_config VALUES ('session_secret',?)",(secrets.token_hex(32),))
@@ -77,14 +78,17 @@ def install(app, connect, valid):
         return username,password
     @app.before_request
     def load_user():
-        g.user=one("SELECT id,username,admin FROM users WHERE id=?",(session.get("uid"),)) if session.get("uid") else None
+        g.user=one("SELECT id,username,admin,password FROM users WHERE id=?",(session.get("uid"),)) if session.get("uid") else None
+        if g.user and session.get("credential") != digest(g.user["password"]):
+            session.clear()
+            g.user=None
         if request.method=="POST" and not request.path.startswith("/api/"):
             token=session.get("csrf","")
             if not token or not hmac.compare_digest(token,request.form.get("csrf","")): abort(400,"Ungültiges Formular.")
     @app.context_processor
     def common():
         if "csrf" not in session: session["csrf"]=secrets.token_urlsafe(24)
-        return dict(csrf=session["csrf"],user=g.user)
+        return dict(csrf=session["csrf"],user=({k:g.user[k] for k in ("id","username","admin")} if g.user else None))
     @app.after_request
     def headers(response):
         response.headers["X-Content-Type-Options"]="nosniff"
@@ -111,6 +115,7 @@ def install(app, connect, valid):
                 if privileged or obj["counts"]:
                     item["participantCount"]=len(ps)
                     item["signedCount"]=sum(p.get("status") in (1,3,6) for p in ps)
+                if e.get("participantsStale"): item["participantsStale"]=True
                 if privileged or obj["names"]:
                     item["participantsComplete"]=True
                     item["participants"]=[{k:p[k] for k in ("name","class","className","status","level") if k in p and (privileged or k=="name" or (k in ("class","className") and obj["classes"]) or (k=="status" and obj["statuses"]) or (k=="level" and obj["levels"]))} for p in ps]
@@ -119,8 +124,10 @@ def install(app, connect, valid):
 
     @bp.get("/")
     def home():
+        q=request.args.get("q","").strip()[:100]
         gs=rows("SELECT * FROM guilds WHERE approved=1 AND visibility='public' ORDER BY name")
-        return render_template("portal.html",view="home",guilds=gs)
+        if q: gs=[obj for obj in gs if q.casefold() in obj["name"].casefold()]
+        return render_template("portal.html",view="home",guilds=gs,q=q)
     @bp.route("/setup",methods=["GET","POST"])
     def setup():
         if one("SELECT id FROM users WHERE admin=1"): abort(404)
@@ -137,6 +144,7 @@ def install(app, connect, valid):
                 uid=db.execute("INSERT INTO users(username,password,admin) VALUES (?,?,1)",(username,generate_password_hash(password))).lastrowid
             session.clear()
             session["uid"]=uid
+            session["credential"]=digest(one("SELECT password FROM users WHERE id=?",(uid,))["password"])
             return redirect(url_for("portal.dashboard"))
         return render_template("portal.html",view="setup")
     @bp.route("/register",methods=["GET","POST"])
@@ -152,6 +160,7 @@ def install(app, connect, valid):
                 abort(409,"Benutzername bereits vergeben.")
             session.clear()
             session["uid"]=uid
+            session["credential"]=digest(one("SELECT password FROM users WHERE id=?",(uid,))["password"])
             return redirect(url_for("portal.dashboard"))
         return render_template("portal.html",view="register")
     @bp.route("/login",methods=["GET","POST"])
@@ -167,9 +176,24 @@ def install(app, connect, valid):
             else:
                 session.clear()
                 session["uid"]=u["id"]
+                session["credential"]=digest(u["password"])
                 session.permanent=True
                 return redirect(url_for("portal.dashboard"))
         return render_template("portal.html",view="login")
+    @bp.route("/account",methods=["GET","POST"])
+    def account():
+        require_login()
+        if request.method=="POST":
+            rate("password:"+str(g.user["id"]))
+            old=request.form.get("old","")
+            password=request.form.get("password","")
+            if len(old)>128 or not check_password_hash(g.user["password"],old) or not 12<=len(password)<=128: abort(400,"Passwort ungültig.")
+            hashed=generate_password_hash(password)
+            with connect() as db:
+                db.execute("UPDATE users SET password=? WHERE id=?",(hashed,g.user["id"]))
+            session.clear()
+            return redirect(url_for("portal.login"))
+        return render_template("portal.html",view="account",feeds=rows("SELECT p.digest,p.character,g.name FROM personal_feeds p JOIN guilds g ON p.guild_id=g.id WHERE p.user_id=?",(g.user["id"],)))
     @bp.post("/logout")
     def logout():
         session.clear()
@@ -209,7 +233,7 @@ def install(app, connect, valid):
     def guild_page(gid):
         obj=guild(gid)
         if not can_view(obj): abort(404)
-        return render_template("portal.html",view="guild",guild=obj,data=snapshot(obj,owner(obj)),manage=owner(obj))
+        return render_template("portal.html",view="guild",guild=obj,data=snapshot(obj,owner(obj)),manage=owner(obj),personal=bool(g.user and personal_allowed(obj,g.user["id"])))
     @bp.route("/guild/<gid>/settings",methods=["GET","POST"])
     def settings(gid):
         obj=manage(gid)
@@ -317,13 +341,14 @@ def install(app, connect, valid):
             part+=ch
         lines.append(part)
         return "\r\n".join(lines)
-    def feed(obj):
+    def feed(obj, character=None):
         if not obj["approved"] or not obj["calendar"]: abort(404)
         data=snapshot(obj,False)
         tz=ZoneInfo(obj["timezone"])
         stamp=dt.datetime.fromtimestamp(data["exportedAt"],dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
         lines=["BEGIN:VCALENDAR","VERSION:2.0","PRODID:-//Guildsync//WoW Guild Calendar//DE","CALSCALE:GREGORIAN","X-WR-CALNAME:"+escape_ics(obj["name"])]
         for e in data["events"]:
+            if character is not None and not any(p.get("name","").casefold()==character.casefold() and p.get("status") in (1,3,6) for p in e.get("participants",[])): continue
             uid=hashlib.sha256((obj["id"]+":"+e["id"]).encode()).hexdigest()+"@guildsync"
             start=dt.datetime.fromisoformat(e["startTime"]).replace(tzinfo=tz).astimezone(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
             lines+=["BEGIN:VEVENT","UID:"+uid,"DTSTAMP:"+stamp,"LAST-MODIFIED:"+stamp,"DTSTART:"+start,"SUMMARY:"+escape_ics(e["title"])]
@@ -341,6 +366,36 @@ def install(app, connect, valid):
         k=key_for(token,"calendar")
         if not k: abort(404)
         return feed(guild(k["guild_id"]))
+    def personal_allowed(obj,uid):
+        if not obj["approved"] or not obj["calendar"] or not obj["names"] or not obj["statuses"]: return False
+        return obj["visibility"] in ("public","unlisted") or obj["owner"]==uid or bool(one("SELECT 1 FROM members m JOIN guild_keys k ON m.key_id=k.id WHERE m.guild_id=? AND m.user_id=? AND k.revoked=0 AND k.kind='viewer'",(obj["id"],uid)))
+    @bp.post("/guild/<gid>/personal-calendar")
+    def personal_create(gid):
+        require_login()
+        obj=guild(gid)
+        if not personal_allowed(obj,g.user["id"]): abort(404)
+        rate("personal:"+str(g.user["id"]),20,3600)
+        character=request.form.get("character","").strip()
+        names={p["name"].casefold() for e in snapshot(obj,False)["events"] for p in e.get("participants",[])}
+        if not character or len(character)>200 or character.casefold() not in names: abort(400,"Charakter nicht in sichtbaren Teilnehmerlisten.")
+        token="gsp_"+secrets.token_urlsafe(32)
+        with connect() as db:
+            db.execute("INSERT INTO personal_feeds VALUES (?,?,?,?,?)",(digest(token),gid,g.user["id"],character,int(time.time())))
+        return render_template("portal.html",view="key",guild=obj,token=token,kind="personal")
+    @bp.get("/personal-calendar/<token>.ics")
+    def personal_feed(token):
+        if len(token)>160: abort(404)
+        row=one("SELECT * FROM personal_feeds WHERE digest=?",(digest(token),))
+        if not row: abort(404)
+        obj=guild(row["guild_id"])
+        if not personal_allowed(obj,row["user_id"]): abort(404)
+        return feed(obj,row["character"])
+    @bp.post("/account/revoke-calendar")
+    def personal_revoke():
+        require_login()
+        with connect() as db:
+            db.execute("DELETE FROM personal_feeds WHERE digest=? AND user_id=?",(request.form.get("id",""),g.user["id"]))
+        return redirect(url_for("portal.account"))
     app.register_blueprint(bp)
     def create_setup_token():
         token=secrets.token_urlsafe(32)
