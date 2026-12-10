@@ -10,6 +10,7 @@ import time
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from flask import Blueprint, abort, flash, g, jsonify, redirect, render_template, request, session, url_for, Response
 from werkzeug.security import generate_password_hash, check_password_hash
+from recipes import clean_crafters, refresh_catalog, search_recipes
 
 def install(app, connect, valid):
     bp = Blueprint("portal", __name__)
@@ -22,6 +23,9 @@ def install(app, connect, valid):
         CREATE TABLE IF NOT EXISTS members (guild_id TEXT NOT NULL, user_id INTEGER NOT NULL, key_id INTEGER NOT NULL, PRIMARY KEY(guild_id,user_id));
         CREATE TABLE IF NOT EXISTS hidden_events (guild_id TEXT NOT NULL, event_id TEXT NOT NULL, PRIMARY KEY(guild_id,event_id));
         CREATE TABLE IF NOT EXISTS ginvite_rosters (guild_id TEXT PRIMARY KEY REFERENCES guilds(id), exported INTEGER NOT NULL, payload TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS ginvite_crafters (guild_id TEXT NOT NULL REFERENCES guilds(id), character_key TEXT NOT NULL, updated INTEGER NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(guild_id,character_key));
+        CREATE TABLE IF NOT EXISTS recipe_visibility (guild_id TEXT PRIMARY KEY REFERENCES guilds(id), visible INTEGER NOT NULL DEFAULT 0);
+        CREATE TABLE IF NOT EXISTS recipe_catalog (spell INTEGER NOT NULL, item INTEGER NOT NULL, name TEXT NOT NULL, english TEXT NOT NULL, profession TEXT NOT NULL, PRIMARY KEY(spell,item));
         CREATE TABLE IF NOT EXISTS ginvite_visibility (guild_id TEXT PRIMARY KEY REFERENCES guilds(id), visible INTEGER NOT NULL DEFAULT 0);
         CREATE TABLE IF NOT EXISTS personal_feeds (digest TEXT PRIMARY KEY, guild_id TEXT NOT NULL, user_id INTEGER NOT NULL, character TEXT NOT NULL, created INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS attempts (bucket TEXT PRIMARY KEY, start INTEGER NOT NULL, count INTEGER NOT NULL);
@@ -231,6 +235,36 @@ def install(app, connect, valid):
             db.execute("UPDATE guilds SET approved=1,owner=? WHERE id=?",(u["id"],gid))
             db.execute("UPDATE guild_keys SET revoked=1 WHERE guild_id=?",(gid,))
         return redirect(url_for("portal.settings",gid=gid))
+    def recipes_visible(obj):
+        row=one("SELECT visible FROM recipe_visibility WHERE guild_id=?",(obj["id"],))
+        return bool(row and row["visible"])
+    @bp.get("/guild/<gid>/recipes")
+    def recipe_page(gid):
+        obj=guild(gid)
+        if not can_view(obj) or not (owner(obj) or recipes_visible(obj)): abort(404)
+        crafters=[json.loads(r["payload"]) for r in rows("SELECT payload FROM ginvite_crafters WHERE guild_id=?",(gid,))]
+        if crafters and not app.testing: refresh_catalog(connect)
+        catalog=rows("SELECT spell,item,name,english,profession FROM recipe_catalog")
+        q=request.args.get("q","").strip()[:150]
+        prof=request.args.get("profession","")[:10]
+        char=request.args.get("character","").strip()[:200]
+        found,profs=search_recipes(crafters,catalog,q,prof,char)
+        # Character filter must not remove available profession choices.
+        if char: _,profs=search_recipes(crafters,[],"","","")
+        page=max(1,request.args.get("page",1,type=int))
+        pages=max(1,(len(found)+49)//50)
+        page=min(page,pages)
+        total=len(found)
+        resolved=sum(r["resolved"] for r in found)
+        return render_template("portal.html",view="recipes",guild=obj,recipes=found[(page-1)*50:page*50],professions=profs,q=q,profession=prof,character=char,page=page,pages=pages,total=total,resolved=resolved,crafter_count=len(crafters),show_recipes=True,manage=owner(obj),catalog_ready=bool(catalog))
+    @bp.post("/guild/<gid>/recipe-visibility")
+    def recipe_settings(gid):
+        manage(gid)
+        with connect() as db:
+            db.execute("INSERT INTO recipe_visibility VALUES (?,?) ON CONFLICT(guild_id) DO UPDATE SET visible=excluded.visible",(gid,int("visible" in request.form)))
+            if request.form.get("delete")=="1":
+                db.execute("DELETE FROM ginvite_crafters WHERE guild_id=?",(gid,))
+        return redirect(url_for("portal.settings",gid=gid))
     def roster_visible(obj):
         row=one("SELECT visible FROM ginvite_visibility WHERE guild_id=?",(obj["id"],))
         return bool(row and row["visible"])
@@ -243,7 +277,7 @@ def install(app, connect, valid):
     def roster_page(gid):
         obj=guild(gid)
         if not can_view(obj) or not (owner(obj) or roster_visible(obj)): abort(404)
-        return render_template("portal.html",view="roster",guild=obj,roster=ginvite_roster(obj),manage=owner(obj))
+        return render_template("portal.html",view="roster",guild=obj,roster=ginvite_roster(obj),manage=owner(obj),show_recipes=bool(owner(obj) or recipes_visible(obj)))
     @bp.post("/guild/<gid>/roster-visibility")
     def roster_settings(gid):
         manage(gid)
@@ -256,7 +290,7 @@ def install(app, connect, valid):
     def guild_page(gid):
         obj=guild(gid)
         if not can_view(obj): abort(404)
-        return render_template("portal.html",view="guild",guild=obj,data=snapshot(obj,owner(obj)),manage=owner(obj),personal=bool(g.user and personal_allowed(obj,g.user["id"])),show_roster=bool(owner(obj) or roster_visible(obj)))
+        return render_template("portal.html",view="guild",guild=obj,data=snapshot(obj,owner(obj)),manage=owner(obj),personal=bool(g.user and personal_allowed(obj,g.user["id"])),show_roster=bool(owner(obj) or roster_visible(obj)),show_recipes=bool(owner(obj) or recipes_visible(obj)))
     @bp.route("/guild/<gid>/settings",methods=["GET","POST"])
     def settings(gid):
         obj=manage(gid)
@@ -271,7 +305,7 @@ def install(app, connect, valid):
                 db.execute("UPDATE guilds SET visibility=?,timezone=?,description=?,names=?,counts=?,classes=?,statuses=?,levels=?,history=?,calendar=? WHERE id=?",(visibility,timezone,*flags,gid))
             flash("Einstellungen gespeichert.")
             return redirect(url_for("portal.settings",gid=gid))
-        return render_template("portal.html",view="settings",guild=obj,data=snapshot(obj,True),roster_visible=roster_visible(obj),keys=rows("SELECT id,kind,label,created,used,revoked FROM guild_keys WHERE guild_id=? ORDER BY id DESC",(gid,)))
+        return render_template("portal.html",view="settings",guild=obj,data=snapshot(obj,True),roster_visible=roster_visible(obj),recipes_visible=recipes_visible(obj),keys=rows("SELECT id,kind,label,created,used,revoked FROM guild_keys WHERE guild_id=? ORDER BY id DESC",(gid,)))
     @bp.post("/guild/<gid>/keys")
     def create_key(gid):
         obj=manage(gid)
@@ -340,12 +374,19 @@ def install(app, connect, valid):
             if not isinstance(spec,str) or len(spec)>100 or any(ord(ch)<32 for ch in spec): abort(400)
             names.add(name.casefold())
             clean.append(dict(name=name,level=level,role=role,specialization=spec))
+        try:
+            crafters=clean_crafters(data.get("crafters",[]))
+        except ValueError as exc:
+            return jsonify(error=str(exc)),400
         with connect() as db:
             db.execute("BEGIN IMMEDIATE")
             if not db.execute("SELECT 1 FROM guild_keys WHERE id=? AND revoked=0",(k["id"],)).fetchone(): abort(401)
             cur=db.execute("INSERT INTO ginvite_rosters VALUES (?,?,?) ON CONFLICT(guild_id) DO UPDATE SET exported=excluded.exported,payload=excluded.payload WHERE excluded.exported>ginvite_rosters.exported",(k["guild_id"],stamp,json.dumps(clean,ensure_ascii=False)))
             db.execute("UPDATE guild_keys SET used=? WHERE id=?",(int(time.time()),k["id"]))
-        return jsonify(accepted=cur.rowcount>0,characters=len(clean))
+            updated_crafters=0
+            for crafter in crafters:
+                updated_crafters+=db.execute("INSERT INTO ginvite_crafters VALUES (?,?,?,?) ON CONFLICT(guild_id,character_key) DO UPDATE SET updated=excluded.updated,payload=excluded.payload WHERE excluded.updated>ginvite_crafters.updated",(k["guild_id"],crafter["name"].casefold(),crafter["updatedAt"],json.dumps(crafter,ensure_ascii=False))).rowcount
+        return jsonify(accepted=cur.rowcount>0 or updated_crafters>0,characters=len(clean),crafters=len(crafters),updatedCrafters=updated_crafters)
     @bp.post("/api/v1/sync/calendar")
     def upload():
         k=bearer()
