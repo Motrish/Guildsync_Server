@@ -21,6 +21,8 @@ def install(app, connect, valid):
         CREATE TABLE IF NOT EXISTS guild_keys (id INTEGER PRIMARY KEY, guild_id TEXT NOT NULL REFERENCES guilds(id), digest TEXT UNIQUE NOT NULL, kind TEXT NOT NULL, label TEXT NOT NULL, created INTEGER NOT NULL, used INTEGER, revoked INTEGER NOT NULL DEFAULT 0);
         CREATE TABLE IF NOT EXISTS members (guild_id TEXT NOT NULL, user_id INTEGER NOT NULL, key_id INTEGER NOT NULL, PRIMARY KEY(guild_id,user_id));
         CREATE TABLE IF NOT EXISTS hidden_events (guild_id TEXT NOT NULL, event_id TEXT NOT NULL, PRIMARY KEY(guild_id,event_id));
+        CREATE TABLE IF NOT EXISTS ginvite_rosters (guild_id TEXT PRIMARY KEY REFERENCES guilds(id), exported INTEGER NOT NULL, payload TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS ginvite_visibility (guild_id TEXT PRIMARY KEY REFERENCES guilds(id), visible INTEGER NOT NULL DEFAULT 0);
         CREATE TABLE IF NOT EXISTS personal_feeds (digest TEXT PRIMARY KEY, guild_id TEXT NOT NULL, user_id INTEGER NOT NULL, character TEXT NOT NULL, created INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS attempts (bucket TEXT PRIMARY KEY, start INTEGER NOT NULL, count INTEGER NOT NULL);
         """)
@@ -229,11 +231,32 @@ def install(app, connect, valid):
             db.execute("UPDATE guilds SET approved=1,owner=? WHERE id=?",(u["id"],gid))
             db.execute("UPDATE guild_keys SET revoked=1 WHERE guild_id=?",(gid,))
         return redirect(url_for("portal.settings",gid=gid))
+    def roster_visible(obj):
+        row=one("SELECT visible FROM ginvite_visibility WHERE guild_id=?",(obj["id"],))
+        return bool(row and row["visible"])
+    def ginvite_roster(obj):
+        if not can_view(obj) or not (owner(obj) or roster_visible(obj)): return None
+        row=one("SELECT exported,payload FROM ginvite_rosters WHERE guild_id=?",(obj["id"],))
+        if not row: return None
+        return dict(exportedAt=row["exported"],characters=json.loads(row["payload"]))
+    @bp.get("/guild/<gid>/roster")
+    def roster_page(gid):
+        obj=guild(gid)
+        if not can_view(obj) or not (owner(obj) or roster_visible(obj)): abort(404)
+        return render_template("portal.html",view="roster",guild=obj,roster=ginvite_roster(obj),manage=owner(obj))
+    @bp.post("/guild/<gid>/roster-visibility")
+    def roster_settings(gid):
+        manage(gid)
+        with connect() as db:
+            db.execute("INSERT INTO ginvite_visibility VALUES (?,?) ON CONFLICT(guild_id) DO UPDATE SET visible=excluded.visible",(gid,int("visible" in request.form)))
+            if request.form.get("delete")=="1":
+                db.execute("DELETE FROM ginvite_rosters WHERE guild_id=?",(gid,))
+        return redirect(url_for("portal.settings",gid=gid))
     @bp.get("/guild/<gid>")
     def guild_page(gid):
         obj=guild(gid)
         if not can_view(obj): abort(404)
-        return render_template("portal.html",view="guild",guild=obj,data=snapshot(obj,owner(obj)),manage=owner(obj),personal=bool(g.user and personal_allowed(obj,g.user["id"])))
+        return render_template("portal.html",view="guild",guild=obj,data=snapshot(obj,owner(obj)),manage=owner(obj),personal=bool(g.user and personal_allowed(obj,g.user["id"])),show_roster=bool(owner(obj) or roster_visible(obj)))
     @bp.route("/guild/<gid>/settings",methods=["GET","POST"])
     def settings(gid):
         obj=manage(gid)
@@ -248,7 +271,7 @@ def install(app, connect, valid):
                 db.execute("UPDATE guilds SET visibility=?,timezone=?,description=?,names=?,counts=?,classes=?,statuses=?,levels=?,history=?,calendar=? WHERE id=?",(visibility,timezone,*flags,gid))
             flash("Einstellungen gespeichert.")
             return redirect(url_for("portal.settings",gid=gid))
-        return render_template("portal.html",view="settings",guild=obj,data=snapshot(obj,True),keys=rows("SELECT id,kind,label,created,used,revoked FROM guild_keys WHERE guild_id=? ORDER BY id DESC",(gid,)))
+        return render_template("portal.html",view="settings",guild=obj,data=snapshot(obj,True),roster_visible=roster_visible(obj),keys=rows("SELECT id,kind,label,created,used,revoked FROM guild_keys WHERE guild_id=? ORDER BY id DESC",(gid,)))
     @bp.post("/guild/<gid>/keys")
     def create_key(gid):
         obj=manage(gid)
@@ -297,6 +320,32 @@ def install(app, connect, valid):
     def sync_status():
         k=bearer()
         return jsonify(guild=k["name"],realm=k["realm"],guildId=k["guild_id"])
+    @bp.post("/api/v1/sync/ginvite")
+    def upload_ginvite():
+        k=bearer()
+        data=request.get_json(silent=True)
+        if not isinstance(data,dict) or data.get("schemaVersion")!=1: abort(400)
+        if not all(isinstance(data.get(x),str) for x in ("guild","realm")): abort(400)
+        if (data["guild"].casefold(),data["realm"].casefold())!=(k["name"].casefold(),k["realm"].casefold()): abort(403)
+        stamp=data.get("exportedAt")
+        chars=data.get("characters")
+        if type(stamp) is not int or not 0<stamp<=time.time()+86400 or not isinstance(chars,list) or not 0<len(chars)<=5000: abort(400)
+        clean=[]; names=set()
+        for p in chars:
+            if not isinstance(p,dict): abort(400)
+            name=p.get("name"); level=p.get("level"); role=p.get("role",""); spec=p.get("specialization","")
+            if not isinstance(name,str) or not name.strip() or len(name)>200 or any(ord(ch)<32 for ch in name) or name.casefold() in names: abort(400)
+            if level is not None and (type(level) is not int or not 1<=level<=100): abort(400)
+            if not isinstance(role,str) or len(role)>3 or any(ch not in "THD" for ch in role): abort(400)
+            if not isinstance(spec,str) or len(spec)>100 or any(ord(ch)<32 for ch in spec): abort(400)
+            names.add(name.casefold())
+            clean.append(dict(name=name,level=level,role=role,specialization=spec))
+        with connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if not db.execute("SELECT 1 FROM guild_keys WHERE id=? AND revoked=0",(k["id"],)).fetchone(): abort(401)
+            cur=db.execute("INSERT INTO ginvite_rosters VALUES (?,?,?) ON CONFLICT(guild_id) DO UPDATE SET exported=excluded.exported,payload=excluded.payload WHERE excluded.exported>ginvite_rosters.exported",(k["guild_id"],stamp,json.dumps(clean,ensure_ascii=False)))
+            db.execute("UPDATE guild_keys SET used=? WHERE id=?",(int(time.time()),k["id"]))
+        return jsonify(accepted=cur.rowcount>0,characters=len(clean))
     @bp.post("/api/v1/sync/calendar")
     def upload():
         k=bearer()
