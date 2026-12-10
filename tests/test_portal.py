@@ -9,7 +9,7 @@ class PortalTest(unittest.TestCase):
     def setUp(self):
         app.config.update(TESTING=True,SESSION_COOKIE_SECURE=False)
         with connect() as db:
-            for table in ("ginvite_rosters","ginvite_visibility","personal_feeds","hidden_events","members","guild_keys","guilds","users","attempts","snapshots"):
+            for table in ("ginvite_crafters","recipe_visibility","recipe_catalog","ginvite_rosters","ginvite_visibility","personal_feeds","hidden_events","members","guild_keys","guilds","users","attempts","snapshots"):
                 db.execute("DELETE FROM "+table)
             db.execute("INSERT INTO users(id,username,password,admin) VALUES (1,'leader',?,1)",(generate_password_hash("test-password-123"),))
             db.execute("INSERT INTO guilds(id,realm,name,owner,approved,visibility,calendar,names,statuses) VALUES ('g1','Forever','Guild A',1,1,'public',1,1,1)")
@@ -64,6 +64,33 @@ class PortalTest(unittest.TestCase):
         self.assertEqual(self.c.get("/guild/g2/roster").status_code,404)
         with connect() as db: db.execute("UPDATE guild_keys SET revoked=1")
         self.assertEqual(send("upload-key",data).status_code,401)
+    def test_recipe_import_search_visibility_and_staleness(self):
+        stamp=int(time.time())
+        c=dict(name="Crafter",updatedAt=stamp,professions=[dict(professionId=186,name="Mining",skill=300,maxSkill=300,recipes=[dict(spellId=2657,itemId=2840),dict(spellId=2657,itemId=2840)])])
+        data=dict(schemaVersion=1,guild="Guild A",realm="Forever",exportedAt=stamp,characters=[dict(name="Crafter",level=60)],crafters=[c])
+        def send(payload,key="upload-key"):
+            return self.c.post("/api/v1/sync/ginvite",json=payload,headers={"Authorization":"Bearer "+key})
+        self.assertEqual(send(data,"read-key").status_code,401)
+        self.assertEqual(send(dict(data,guild="Guild B")).status_code,403)
+        # Existing old client snapshot with same timestamp must not block recipe import.
+        old=dict(data); old.pop("crafters")
+        self.assertTrue(send(old).json["accepted"])
+        self.assertTrue(send(data).json["accepted"])
+        self.assertEqual(send(data).json["updatedCrafters"],0)
+        self.assertEqual(send(dict(data,crafters=[dict(c,updatedAt=stamp-1,professions=[])])).json["updatedCrafters"],0)
+        self.assertEqual(self.c.get("/guild/g1/recipes").status_code,404)
+        with connect() as db:
+            db.execute("INSERT INTO recipe_visibility VALUES ('g1',1)")
+            db.execute("INSERT INTO recipe_catalog VALUES (2657,2840,'Kupfer verhütten','Smelt Copper','mining')")
+        page=self.c.get("/guild/g1/recipes?q=kupfer&profession=186")
+        self.assertEqual(page.status_code,200)
+        self.assertIn("Kupfer verhütten",page.get_data(as_text=True))
+        self.assertIn("Crafter",page.get_data(as_text=True))
+        self.assertNotIn("Kupfer verhütten",self.c.get("/guild/g1/recipes?q=unmatched").get_data(as_text=True))
+        self.assertIn("Kupfer verhütten",self.c.get("/guild/g1/recipes?q=Smelt").get_data(as_text=True))
+        self.assertEqual(self.c.get("/guild/g2/recipes").status_code,404)
+        with connect() as db: db.execute("UPDATE guilds SET visibility='private' WHERE id='g1'")
+        self.assertEqual(self.c.get("/guild/g1/recipes").status_code,404)
     def test_personal_feed(self):
         self.upload()
         self.login()
