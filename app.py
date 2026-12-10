@@ -4,13 +4,12 @@ from flask import Flask, request, jsonify, render_template_string, abort
 
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 2 * 1024 * 1024
-TOKEN = os.environ.get("GUILDSYNC_TOKEN", "")
-if len(TOKEN) < 24:
-    raise RuntimeError("GUILDSYNC_TOKEN must contain at least 24 characters")
 DB = Path(os.environ.get("GUILDSYNC_DB", "/data/calendar.db"))
 DB.parent.mkdir(parents=True, exist_ok=True)
 def connect():
-    return sqlite3.connect(DB, timeout=15)
+    db = sqlite3.connect(DB, timeout=15)
+    db.execute("PRAGMA foreign_keys=ON")
+    return db
 with connect() as db:
     db.execute("CREATE TABLE IF NOT EXISTS snapshots (realm TEXT, guild TEXT, exported INTEGER NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(realm,guild))")
 
@@ -56,29 +55,6 @@ def valid(data):
                     return False
     return True
 
-@app.post("/api/v1/sync/calendar")
-def sync():
-    if not hmac.compare_digest(request.headers.get("Authorization","").encode(), ("Bearer " + TOKEN).encode()):
-        abort(401)
-    data = request.get_json(silent=True)
-    if not valid(data):
-        return jsonify(error="Invalid schema v1 snapshot"),400
-    with connect() as db:
-        cursor = db.execute("""INSERT INTO snapshots VALUES (?,?,?,?)
-          ON CONFLICT(realm,guild) DO UPDATE SET exported=excluded.exported,payload=excluded.payload
-          WHERE excluded.exported > snapshots.exported""",
-          (data["realm"], data["guild"], data["exportedAt"], json.dumps(data, ensure_ascii=False)))
-        changed = cursor.rowcount > 0
-    return jsonify(accepted=changed, events=len(data["events"]))
-
-def snapshots():
-    with connect() as db:
-        return [json.loads(row[0]) for row in db.execute("SELECT payload FROM snapshots ORDER BY guild,realm")]
-
-@app.get("/api/v1/events")
-def events():
-    return jsonify(snapshots=snapshots())
-
 @app.get("/health")
 def health():
     return jsonify(status="ok")
@@ -106,51 +82,19 @@ def class_color(value):
 def signed_count(event):
     return sum(p.get("status") in (1,3,6) for p in event.get("participants",[]))
 
-PAGE = """<!doctype html>
-<html lang="de"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Guildsync · Gildenkalender</title>
-<style>
-*{box-sizing:border-box}body{margin:0;background:#11151c;color:#e5e9f1;font:16px system-ui,sans-serif}
-header{border-bottom:1px solid #303846;background:#191f29;padding:26px max(5%,20px)}
-header b{color:#e7bd72;font-size:26px}header span{color:#9ba6b7;margin-left:12px}
-main{max-width:1100px;margin:auto;padding:30px 20px}h1{font-size:30px;margin:0 0 12px}
-h2{font-size:20px;margin-top:30px}small,.muted{color:#a7b2c4}
-.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,290px),1fr));gap:16px}
-article{border:1px solid #384353;border-radius:12px;background:#1b222e;padding:20px;overflow-wrap:anywhere}
-article h3{margin:10px 0;font-size:22px;color:#f1d29a}time{font-weight:600;color:#b9c9ed}
-p{white-space:pre-wrap;line-height:1.55}.empty{padding:30px;border:1px dashed #465164;border-radius:12px}
-.roster{border-top:1px solid #384353;margin-top:16px;padding-top:12px}
-.roster summary{cursor:pointer;font-weight:600}.group{margin-top:14px}.group h4{font-size:13px;margin:0 0 6px;color:#a7b2c4}
-.player{display:flex;justify-content:space-between;gap:8px;padding:5px 0;border-bottom:1px solid #303846;font-size:14px}
-.player b{font-weight:600}.status-3,.status-6,.status-1{color:#8bd5a0!important}.status-8,.status-5{color:#e7bd72!important}.status-2,.status-4{color:#ef9090!important}
-</style></head><body><header><b>Guildsync</b><span>WoW Forever</span></header>
-<main><h1>Gildenkalender</h1><div class="muted">Termine aus World of Warcraft · Uhrzeiten wie im Spielkalender</div>
-{% for s in snapshots %}
-<h2>{{s.guild}} <small>· {{s.realm}}</small></h2>
-<p class="muted">Letzter Export: {{s.exportedAt|stamp}} · {{s.events|length}} Termine</p>
-<div class="grid">{% for e in s.events|sort(attribute='startTime') %}
-<article><time>{{e.startTime[8:10]}}.{{e.startTime[5:7]}}.{{e.startTime[:4]}} · {{e.startTime[11:16]}} Uhr</time>
-<h3>{{e.title}}</h3><small>{{e.eventType}}</small><p>{{e.description}}</p>
-{% if e.participantsComplete and e.participants is defined %}
-<details class="roster" open><summary>{{e|signed_count}} Zusagen · {{e.participants|length}} Charaktere</summary>
-{% for status,label,players in e|roster_groups %}
-<section class="group"><h4 class="status-{{status}}">{{label}} · {{players|length}}</h4>
-{% for p in players %}<div class="player"><b style="color:{{p.get('class','')|class_color}}" title="{{p.get('className','')}}">{{p.name}}</b><small>{{label}}{% if p.level %} · Stufe {{p.level}}{% endif %}</small></div>{% endfor %}
-</section>{% else %}<p class="muted">Keine Teilnehmer vorhanden.</p>{% endfor %}
-</details>
-{% else %}<p class="muted roster">Teilnehmerliste noch nicht vollständig exportiert.</p>{% endif %}
-</article>
-{% else %}<div class="empty">Keine Termine im letzten Export.</div>{% endfor %}</div>
-{% else %}<p class="empty">Noch keine Kalenderdaten vorhanden. Starte den Export in WoW mit /gs sync.</p>{% endfor %}
-</main></body></html>"""
-
 @app.template_filter("stamp")
 def stamp(ts):
     return datetime.datetime.fromtimestamp(ts, datetime.timezone.utc).strftime("%d.%m.%Y %H:%M UTC")
 
-@app.get("/")
-def index():
-    return render_template_string(PAGE, snapshots=snapshots())
+from portal import install
+from werkzeug.middleware.proxy_fix import ProxyFix
+if os.environ.get('GUILDSYNC_TRUST_PROXY') == '1':
+    app.wsgi_app = ProxyFix(app.wsgi_app, x_proto=1, x_for=1)
+create_setup_token = install(app, connect, valid)
 
-if __name__ == "__main__":
-    app.run(host="127.0.0.1",port=8080)
+if __name__ == '__main__':
+    import sys
+    if sys.argv[1:] == ['setup-token']:
+        create_setup_token()
+    else:
+        app.run(host='127.0.0.1', port=8080)
