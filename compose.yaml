@@ -1,0 +1,12 @@
+services:
+  guildsync:
+    build: .
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    environment:
+      GUILDSYNC_TOKEN: ${GUILDSYNC_TOKEN:?Set GUILDSYNC_TOKEN in .env}
+    volumes:
+      - calendar:/data
+volumes:
+  calendar:
