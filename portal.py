@@ -12,6 +12,7 @@ from flask import Blueprint, abort, flash, g, jsonify, redirect, render_template
 from werkzeug.security import generate_password_hash, check_password_hash
 from recipes import clean_crafters, refresh_catalog, search_recipes, PROFESSIONS
 from wow_assets import initialize as initialize_assets, install_assets, refresh_items, FALLBACK
+from guild_views import MODULES, clean_views
 
 def install(app, connect, valid):
     bp = Blueprint("portal", __name__)
@@ -24,6 +25,8 @@ def install(app, connect, valid):
         CREATE TABLE IF NOT EXISTS members (guild_id TEXT NOT NULL, user_id INTEGER NOT NULL, key_id INTEGER NOT NULL, PRIMARY KEY(guild_id,user_id));
         CREATE TABLE IF NOT EXISTS hidden_events (guild_id TEXT NOT NULL, event_id TEXT NOT NULL, PRIMARY KEY(guild_id,event_id));
         CREATE TABLE IF NOT EXISTS ginvite_rosters (guild_id TEXT PRIMARY KEY REFERENCES guilds(id), exported INTEGER NOT NULL, payload TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS guild_view_data (guild_id TEXT NOT NULL REFERENCES guilds(id), module TEXT NOT NULL, exported INTEGER NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(guild_id,module));
+        CREATE TABLE IF NOT EXISTS guild_view_visibility (guild_id TEXT NOT NULL REFERENCES guilds(id), module TEXT NOT NULL, visible INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(guild_id,module));
         CREATE TABLE IF NOT EXISTS ginvite_crafters (guild_id TEXT NOT NULL REFERENCES guilds(id), character_key TEXT NOT NULL, updated INTEGER NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(guild_id,character_key));
         CREATE TABLE IF NOT EXISTS recipe_visibility (guild_id TEXT PRIMARY KEY REFERENCES guilds(id), visible INTEGER NOT NULL DEFAULT 0);
         CREATE TABLE IF NOT EXISTS recipe_catalog (spell INTEGER NOT NULL, item INTEGER NOT NULL, name TEXT NOT NULL, english TEXT NOT NULL, profession TEXT NOT NULL, PRIMARY KEY(spell,item));
@@ -96,7 +99,7 @@ def install(app, connect, valid):
     @app.context_processor
     def common():
         if "csrf" not in session: session["csrf"]=secrets.token_urlsafe(24)
-        return dict(csrf=session["csrf"],user=({k:g.user[k] for k in ("id","username","admin")} if g.user else None))
+        return dict(guild_nav=guild_nav,csrf=session["csrf"],user=({k:g.user[k] for k in ("id","username","admin")} if g.user else None))
     @app.after_request
     def headers(response):
         response.headers["X-Content-Type-Options"]="nosniff"
@@ -237,6 +240,75 @@ def install(app, connect, valid):
             db.execute("UPDATE guilds SET approved=1,owner=? WHERE id=?",(u["id"],gid))
             db.execute("UPDATE guild_keys SET revoked=1 WHERE guild_id=?",(gid,))
         return redirect(url_for("portal.settings",gid=gid))
+    def module_visible(obj,module):
+        row=one("SELECT visible FROM guild_view_visibility WHERE guild_id=? AND module=?",(obj["id"],module))
+        return bool(row and row["visible"])
+    def guild_nav(obj):
+        if not can_view(obj): return []
+        gid=obj["id"]; privileged=owner(obj)
+        result=[("overview","Übersicht",url_for("portal.guild_overview",gid=gid))]
+        for module in ("community","onboarding","achievements","groups"):
+            if privileged or module_visible(obj,module):
+                result.append((module,MODULES[module][0],url_for("portal.module_page",gid=gid,module=module)))
+        result.append(("guild","Kalender",url_for("portal.guild_page",gid=gid)))
+        if privileged or module_visible(obj,"loot"):result.append(("loot",MODULES["loot"][0],url_for("portal.module_page",gid=gid,module="loot")))
+        if privileged or roster_visible(obj):result.append(("roster","Mitglieder",url_for("portal.roster_page",gid=gid)))
+        if privileged or module_visible(obj,"members"):result.append(("members",MODULES["members"][0],url_for("portal.module_page",gid=gid,module="members")))
+        if privileged or recipes_visible(obj):result.append(("recipes","Rezepte & Berufe",url_for("portal.recipe_page",gid=gid)))
+        if privileged or module_visible(obj,"wishlist"):result.append(("wishlist",MODULES["wishlist"][0],url_for("portal.module_page",gid=gid,module="wishlist")))
+        if privileged:result.append(("settings","Einstellungen",url_for("portal.settings",gid=gid)))
+        return result
+    @bp.get("/guild/<gid>/overview")
+    def guild_overview(gid):
+        obj=guild(gid)
+        if not can_view(obj):abort(404)
+        data=snapshot(obj,owner(obj))
+        roster=ginvite_roster(obj)
+        community=None
+        if owner(obj) or module_visible(obj,"community"):
+            row=one("SELECT payload FROM guild_view_data WHERE guild_id=? AND module='community'",(gid,))
+            community=json.loads(row["payload"])[:6] if row else []
+        return render_template("portal.html",view="overview",guild=obj,data=data,roster=roster,community=community,manage=owner(obj))
+    @bp.get("/guild/<gid>/modules/<module>")
+    def module_page(gid,module):
+        obj=guild(gid)
+        if module not in MODULES or not can_view(obj) or not (owner(obj) or module_visible(obj,module)):abort(404)
+        row=one("SELECT exported,payload FROM guild_view_data WHERE guild_id=? AND module=?",(gid,module))
+        values=json.loads(row["payload"]) if row else []
+        if module in ("loot","wishlist") and values and not app.testing:refresh_items(connect)
+        items={r["id"]:dict(r) for r in rows("SELECT * FROM item_catalog")} if module in ("loot","wishlist") else {}
+        q=request.args.get("q","").strip()[:150]
+        enriched=[]
+        for v in values:
+            item=items.get(v["itemId"],{})
+            v["itemName"]=item.get("name","Item #"+str(v["itemId"]) if v["itemId"] else "")
+            v["icon"]=item.get("icon",FALLBACK)
+            v["quality"]=item.get("quality",v["value"] if module=="loot" else 1)
+            if not q or all(w in (" ".join(str(v[k]) for k in ("title","character","detail","itemName","itemId"))).casefold() for w in q.casefold().split()):enriched.append(v)
+        enriched.sort(key=lambda v:-v["timestamp"])
+        total=len(enriched)
+        pages=max(1,(total+49)//50)
+        page=min(pages,max(1,request.args.get("page",1,type=int)))
+        # Wishlist's right side groups demand by item, within the authorized snapshot.
+        demand={}
+        if module=="wishlist":
+            for v in enriched:
+                if not v["itemId"]:continue
+                entry=demand.setdefault(v["itemId"],dict(name=v["itemName"],icon=v["icon"],quality=v["quality"],people=set(),id=v["itemId"]))
+                entry["people"].add(v["character"])
+        return render_template("portal.html",view="module",module=module,guild=obj,heading=MODULES[module][0],subtitle=MODULES[module][1],values=enriched[(page-1)*50:page*50],total=total,page=page,pages=pages,q=q,exported=row["exported"] if row else 0,demand=sorted(demand.values(),key=lambda d:(-len(d["people"]),d["name"].casefold())),manage=owner(obj))
+    @bp.post("/guild/<gid>/module-visibility")
+    def module_settings(gid):
+        manage(gid)
+        with connect() as db:
+            if request.form.get("delete") in MODULES:
+                module=request.form["delete"]
+                db.execute("DELETE FROM guild_view_data WHERE guild_id=? AND module=?",(gid,module))
+                db.execute("INSERT INTO guild_view_visibility VALUES (?,?,0) ON CONFLICT(guild_id,module) DO UPDATE SET visible=0",(gid,module))
+            else:
+                for module in MODULES:
+                    db.execute("INSERT INTO guild_view_visibility VALUES (?,?,?) ON CONFLICT(guild_id,module) DO UPDATE SET visible=excluded.visible",(gid,module,int(module in request.form)))
+        return redirect(url_for("portal.settings",gid=gid))
     def recipes_visible(obj):
         row=one("SELECT visible FROM recipe_visibility WHERE guild_id=?",(obj["id"],))
         return bool(row and row["visible"])
@@ -323,7 +395,7 @@ def install(app, connect, valid):
                 db.execute("UPDATE guilds SET visibility=?,timezone=?,description=?,names=?,counts=?,classes=?,statuses=?,levels=?,history=?,calendar=? WHERE id=?",(visibility,timezone,*flags,gid))
             flash("Einstellungen gespeichert.")
             return redirect(url_for("portal.settings",gid=gid))
-        return render_template("portal.html",view="settings",guild=obj,data=snapshot(obj,True),roster_visible=roster_visible(obj),recipes_visible=recipes_visible(obj),keys=rows("SELECT id,kind,label,created,used,revoked FROM guild_keys WHERE guild_id=? ORDER BY id DESC",(gid,)))
+        return render_template("portal.html",view="settings",guild=obj,data=snapshot(obj,True),roster_visible=roster_visible(obj),recipes_visible=recipes_visible(obj),module_flags=[(key,label[0],module_visible(obj,key)) for key,label in MODULES.items()],keys=rows("SELECT id,kind,label,created,used,revoked FROM guild_keys WHERE guild_id=? ORDER BY id DESC",(gid,)))
     @bp.post("/guild/<gid>/keys")
     def create_key(gid):
         obj=manage(gid)
@@ -394,6 +466,7 @@ def install(app, connect, valid):
             clean.append(dict(name=name,level=level,role=role,specialization=spec))
         try:
             crafters=clean_crafters(data.get("crafters",[]))
+            views=clean_views(data.get("guildViews"))
         except ValueError as exc:
             return jsonify(error=str(exc)),400
         with connect() as db:
@@ -404,7 +477,10 @@ def install(app, connect, valid):
             updated_crafters=0
             for crafter in crafters:
                 updated_crafters+=db.execute("INSERT INTO ginvite_crafters VALUES (?,?,?,?) ON CONFLICT(guild_id,character_key) DO UPDATE SET updated=excluded.updated,payload=excluded.payload WHERE excluded.updated>ginvite_crafters.updated",(k["guild_id"],crafter["name"].casefold(),crafter["updatedAt"],json.dumps(crafter,ensure_ascii=False))).rowcount
-        return jsonify(accepted=cur.rowcount>0 or updated_crafters>0,characters=len(clean),crafters=len(crafters),updatedCrafters=updated_crafters)
+            updated_views=0
+            for module,entries in views.items():
+                updated_views+=db.execute("INSERT INTO guild_view_data VALUES (?,?,?,?) ON CONFLICT(guild_id,module) DO UPDATE SET exported=excluded.exported,payload=excluded.payload WHERE excluded.exported>guild_view_data.exported",(k["guild_id"],module,stamp,json.dumps(entries,ensure_ascii=False))).rowcount
+        return jsonify(accepted=cur.rowcount>0 or updated_crafters>0 or updated_views>0,characters=len(clean),crafters=len(crafters),updatedCrafters=updated_crafters,updatedViews=updated_views)
     @bp.post("/api/v1/sync/calendar")
     def upload():
         k=bearer()
