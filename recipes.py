@@ -65,7 +65,8 @@ def refresh_catalog(connect, force=False):
     except (OSError,ValueError,KeyError,TypeError):
         return False
 
-def search_recipes(crafters,catalog,q="",profession="",character=""):
+def search_recipes(crafters,catalog,q="",profession="",character="",items=None):
+    items=items or {}
     by_spell={}
     for row in catalog:
         by_spell.setdefault(row[0],[]).append(row)
@@ -85,12 +86,13 @@ def search_recipes(crafters,catalog,q="",profession="",character=""):
                     exact=[x for x in candidates if x[1]==item]
                     # Do not silently substitute an unrelated recipe with the same product.
                     matched=exact[0] if len(exact)==1 else None
-                    name=matched[2] if matched else "Rezept #"+str(spell)
-                    result[key]=dict(name=name,english=matched[3] if matched else "",resolved=bool(matched),spellId=spell,itemId=item,profession=label,crafters=[])
+                    item_data=items.get(item,{})
+                    name=matched[2] if matched else item_data.get("name") or "Rezept #"+str(spell)
+                    result[key]=dict(name=name,english=matched[3] if matched else "",resolved=bool(matched or item_data),spellId=spell,itemId=item,profession=label,professionId=pid,key=f"{pid}-{spell}-{item}",icon=item_data.get("icon",""),quality=item_data.get("quality",1),itemName=item_data.get("name",""),itemEnglish=item_data.get("english",""),crafters=[])
                 result[key]["crafters"].append(dict(name=crafter["name"],skill=p["skill"],maxSkill=p["maxSkill"],updatedAt=crafter["updatedAt"]))
     found=[]
     for r in result.values():
-        hay=" ".join([r["name"],r["english"],str(r["spellId"]),str(r["itemId"]),r["profession"]]+[c["name"] for c in r["crafters"]]).casefold()
+        hay=" ".join([r["name"],r["english"],str(r["spellId"]),str(r["itemId"]),r["profession"],r["itemName"],r["itemEnglish"]]+[c["name"] for c in r["crafters"]]).casefold()
         if all(word in hay for word in q.casefold().split()):
             r["crafters"].sort(key=lambda c:(-c["skill"],c["name"].casefold()))
             found.append(r)
