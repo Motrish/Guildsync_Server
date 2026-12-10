@@ -9,7 +9,7 @@ class PortalTest(unittest.TestCase):
     def setUp(self):
         app.config.update(TESTING=True,SESSION_COOKIE_SECURE=False)
         with connect() as db:
-            for table in ("personal_feeds","hidden_events","members","guild_keys","guilds","users","attempts","snapshots"):
+            for table in ("ginvite_rosters","ginvite_visibility","personal_feeds","hidden_events","members","guild_keys","guilds","users","attempts","snapshots"):
                 db.execute("DELETE FROM "+table)
             db.execute("INSERT INTO users(id,username,password,admin) VALUES (1,'leader',?,1)",(generate_password_hash("test-password-123"),))
             db.execute("INSERT INTO guilds(id,realm,name,owner,approved,visibility,calendar,names,statuses) VALUES ('g1','Forever','Guild A',1,1,'public',1,1,1)")
@@ -46,6 +46,24 @@ class PortalTest(unittest.TestCase):
         self.assertEqual(self.c.get("/account").status_code,200)
         self.assertEqual(self.c.get("/guild/g1/settings").status_code,200)
         self.assertEqual(self.c.post("/guild/g1/keys",data={"kind":"upload"}).status_code,400)
+    def test_ginvite_scoping_and_visibility(self):
+        data=dict(schemaVersion=1,guild="Guild A",realm="Forever",exportedAt=int(time.time()),characters=[dict(name="Example",level=60,role="TH",specialization="Protection",private="must-not-store")])
+        def send(key,payload):
+            return self.c.post("/api/v1/sync/ginvite",json=payload,headers={"Authorization":"Bearer "+key})
+        self.assertEqual(send("read-key",data).status_code,401)
+        self.assertEqual(send("upload-key",dict(data,guild="Guild B")).status_code,403)
+        self.assertEqual(send("upload-key",dict(data,characters=[dict(name="Bad",level=999)])).status_code,400)
+        self.assertTrue(send("upload-key",data).json["accepted"])
+        self.assertFalse(send("upload-key",data).json["accepted"])
+        self.assertEqual(self.c.get("/guild/g1/roster").status_code,404)
+        with connect() as db:
+            row=db.execute("SELECT payload FROM ginvite_rosters WHERE guild_id='g1'").fetchone()
+            self.assertNotIn("must-not-store",row[0])
+            db.execute("INSERT INTO ginvite_visibility VALUES ('g1',1)")
+        self.assertIn("Example",self.c.get("/guild/g1/roster").get_data(as_text=True))
+        self.assertEqual(self.c.get("/guild/g2/roster").status_code,404)
+        with connect() as db: db.execute("UPDATE guild_keys SET revoked=1")
+        self.assertEqual(send("upload-key",data).status_code,401)
     def test_personal_feed(self):
         self.upload()
         self.login()
