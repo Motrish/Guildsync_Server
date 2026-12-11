@@ -1,0 +1,94 @@
+(() => {
+  "use strict";
+  const selector="[data-wow-item],[data-wow-character],[data-wow-spell]";
+  const tip=document.createElement("div");
+  tip.className="wow-tooltip";tip.id="guildsync-wow-tooltip";tip.setAttribute("role","tooltip");tip.hidden=true;
+  document.body.append(tip);
+  const cache=new Map(), pending=new Map();
+  const quality=["#9d9d9d","#ffffff","#1eff00","#0070dd","#a335ee","#ff8000","#e6cc80","#00ccff"];
+  const classes={WARRIOR:"#C79C6E",PALADIN:"#F58CBA",HUNTER:"#ABD473",ROGUE:"#FFF569",PRIEST:"#FFFFFF",SHAMAN:"#0070DE",MAGE:"#69CCF0",WARLOCK:"#9482C9",DRUID:"#FF7D0A"};
+  let active=null, generation=0, pinned=false, lastPointer="mouse";
+  const el=(tag,cls,text)=>{const n=document.createElement(tag);if(cls)n.className=cls;if(text!==undefined)n.textContent=text;return n;};
+  function position(){
+    if(!active||tip.hidden)return;
+    const rect=active.getBoundingClientRect(),w=tip.offsetWidth,h=tip.offsetHeight;
+    let x=rect.right+9,y=rect.top;
+    if(x+w>innerWidth-8)x=rect.left-w-9;
+    if(x<8){x=Math.max(8,Math.min(rect.left,innerWidth-w-8));y=rect.bottom+8;if(y+h>innerHeight-8)y=rect.top-h-8;}
+    tip.style.left=Math.max(8,Math.min(x,innerWidth-w-8))+"px";
+    tip.style.top=Math.max(8,Math.min(y,innerHeight-h-8))+"px";
+  }
+  function header(target,name,color){
+    tip.replaceChildren();
+    const row=el("div","wow-tooltip-head");
+    const icon=target.querySelector("img.wow-icon");
+    if(icon){const img=el("img");img.src=icon.src;img.alt="";row.append(img);}
+    const title=el("div","wow-tooltip-title",name);title.style.color=color;row.append(title);tip.append(row);
+  }
+  function line(text,right="",color="",kind=""){
+    if(kind==="sp"){tip.append(el("div","wow-tooltip-space"));return;}
+    if(kind==="hr"){tip.append(el("div","wow-tooltip-rule"));return;}
+    const node=el("div","wow-tooltip-line");
+    if(["y","g","gr","r","b"].includes(color))node.classList.add("c-"+color);
+    if(["desc","set"].includes(kind))node.classList.add("k-"+kind);
+    node.append(el("span","",text||""));if(right)node.append(el("span","",right));tip.append(node);
+  }
+  function item(target,data){
+    const d=target.dataset;
+    header(target,data?.name||d.wowName||"Item #"+d.wowItem,quality[data?.quality??Number(d.wowQuality)]||quality[1]);
+    if(data?.lines?.length){for(const row of data.lines)line(row.t,row.r,row.c,row.k);}
+    else {if(d.wowProfession)line(d.wowProfession);line("Item-ID: "+d.wowItem);tip.append(el("div","wow-tooltip-note",data?"Detailwerte momentan nicht verfügbar.":"Itemdaten werden geladen …"));}
+    for(const n of data?.notes||[])tip.append(el("div","wow-tooltip-note",n));
+    tip.append(el("div","wow-tooltip-footer","Data by Umbral Market · WoW Forever"));position();
+  }
+  function character(target){
+    const d=target.dataset;
+    header(target,d.wowCharacter,classes[d.wowClass]||"#d0d5df");
+    line([d.wowLevel?"Stufe "+d.wowLevel:"",d.wowClassLabel||""].filter(Boolean).join(" · ")||"Klasse / Stufe unbekannt");
+    if(d.wowRole)line("Raidrolle: "+d.wowRole,"","g");
+    if(d.wowSpec)line("Skillung: "+d.wowSpec);
+    if(d.wowMain)line("Main: "+d.wowMain);
+    if(d.wowProfession)line(d.wowProfession+(d.wowSkill?" · "+d.wowSkill:""),"","y");
+    if(d.wowStatus)line("Anmeldestatus: "+d.wowStatus);
+    tip.append(el("div","wow-tooltip-footer","Guildsync · Synchronisierte Gildendaten"));position();
+  }
+  function spell(target){
+    const d=target.dataset;
+    header(target,d.wowName||"Zauber #"+d.wowSpell,"#ffd100");
+    if(d.wowProfession)line(d.wowProfession);
+    line("Zauber-ID: "+d.wowSpell);
+    tip.append(el("div","wow-tooltip-note","Für dieses Rezept ist kein Gegenstands-Tooltip vorhanden."));
+    position();
+  }
+  function load(id){
+    if(cache.has(id))return Promise.resolve(cache.get(id));
+    if(pending.has(id))return pending.get(id);
+    const task=fetch("/assets/wow/item/"+encodeURIComponent(id)+"/tooltip",{headers:{Accept:"application/json"},credentials:"same-origin"})
+      .then(r=>r.ok?r.json():{unavailable:true})
+      .catch(()=>({unavailable:true}))
+      .then(data=>{pending.delete(id);if(data.lines?.length)cache.set(id,data);return data;});
+    pending.set(id,task);return task;
+  }
+  function show(target,keep=false){
+    if(active&&active!==target)active.removeAttribute("aria-describedby");
+    active=target;pinned=keep;const version=++generation;
+    tip.hidden=false;target.setAttribute("aria-describedby",tip.id);
+    if(target.dataset.wowCharacter){character(target);return;}
+    if(target.dataset.wowSpell){spell(target);return;}
+    const id=target.dataset.wowItem;
+    item(target,cache.get(id));
+    if(/^[1-9]\d{0,9}$/.test(id))load(id).then(data=>{if(active===target&&generation===version)item(target,data);});
+  }
+  function hide(){if(active)active.removeAttribute("aria-describedby");active=null;pinned=false;generation++;tip.hidden=true;}
+  const targetOf=e=>e.target instanceof Element?e.target.closest(selector):null;
+  document.addEventListener("pointerdown",e=>{lastPointer=e.pointerType||"mouse";if(!targetOf(e))hide();},true);
+  document.addEventListener("pointerover",e=>{const t=targetOf(e);if(t&&e.pointerType!=="touch"&&!(e.relatedTarget instanceof Node&&t.contains(e.relatedTarget))){show(t);}});
+  document.addEventListener("pointerout",e=>{const t=targetOf(e);if(t&&active===t&&!pinned&&!(e.relatedTarget instanceof Node&&t.contains(e.relatedTarget))&&document.activeElement!==t)hide();});
+  document.addEventListener("focusin",e=>{const t=targetOf(e);if(t)show(t);});
+  document.addEventListener("focusout",e=>{if(active===targetOf(e)&&!pinned)hide();});
+  document.addEventListener("click",e=>{const t=targetOf(e);if(!t)return;
+    if(t.tagName==="BUTTON"||lastPointer==="touch"){e.preventDefault();e.stopPropagation();if(active===t&&pinned)hide();else show(t,true);}
+  });
+  document.addEventListener("keydown",e=>{if(e.key==="Escape")hide();});
+  addEventListener("resize",position);addEventListener("scroll",position,true);
+})();
