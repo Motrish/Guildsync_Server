@@ -18,6 +18,9 @@ def valid(data):
         return False
     if not all(isinstance(data.get(k), str) and 0 < len(data[k]) <= 200 for k in ("realm", "guild")):
         return False
+    from portal import REGIONS, RULESETS, FACTIONS
+    for field,allowed in (("region",REGIONS),("ruleset",RULESETS),("faction",FACTIONS)):
+        if field in data and (not isinstance(data[field],str) or data[field] not in allowed+("",)):return False
     ts = data.get("exportedAt")
     if type(ts) is not int or ts < 0 or ts > time.time() + 86400:
         return False
