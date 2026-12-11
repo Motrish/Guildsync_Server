@@ -1,0 +1,89 @@
+import os
+import pathlib
+import subprocess
+import tempfile
+import unittest
+
+SCRIPT=pathlib.Path(__file__).resolve().parents[1]/"scripts/auto-update.sh"
+OLD="a"*40
+NEW="b"*40
+GIT=r"""#!/bin/bash
+echo "git $*" >> "$MOCK_LOG"
+case "$1" in
+ branch) echo main;;
+ status) if [[ "${DIRTY:-0}" == 1 ]]; then echo " M app.py"; fi;;
+ remote) echo https://github.com/Motrish/Guildsync_Server.git;;
+ rev-parse) if [[ "$2" == HEAD ]]; then cat "$MOCK_HEAD"; else echo "$CANDIDATE"; fi;;
+ fetch|merge-base) ;;
+ -c) echo "$CANDIDATE" > "$MOCK_HEAD";;
+ reset) echo "$OLD_SHA" > "$MOCK_HEAD";;
+ *) exit 99;;
+esac
+exit 0
+"""
+DOCKER=r"""#!/bin/bash
+echo "docker $*" >> "$MOCK_LOG"
+if [[ "$1" == inspect ]]; then
+  if [[ "$3" == '{{.Image}}' ]]; then echo "sha256:$4"; else echo "project-$4:latest"; fi
+elif [[ "$1" == image ]]; then exit 0
+elif [[ "$1" == compose ]]; then
+  shift 3
+  case "$1" in
+    ps) if [[ "${@: -1}" == guildsync || "${BOT:-0}" == 1 ]]; then echo "${@: -1}"; fi;;
+    exec) if [[ "$*" == *sys.stdout.buffer* ]]; then
+      if [[ "${BACKUP_FAIL:-0}" == 1 ]]; then exit 1; fi
+      printf 'SQLite mock backup'
+    fi;;
+    build) if [[ "${BUILD_FAIL:-0}" == 1 ]]; then exit 1; fi;;
+    up) ;;
+    *) exit 98;;
+  esac
+else exit 97
+fi
+exit 0
+"""
+PYTHON=r"""#!/bin/bash
+cat >/dev/null
+echo "ci $*" >> "$MOCK_LOG"
+[[ "${CI_OK:-0}" == 1 ]]
+"""
+class HostUpdaterTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp=tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root=pathlib.Path(self.tmp.name)
+        self.bin=self.root/"bin"; self.bin.mkdir()
+        self.log=self.root/"log";self.log.touch()
+        self.head=self.root/"head";self.head.write_text(OLD+"\n")
+        for name,body in (("git",GIT),("docker",DOCKER),("python3",PYTHON)):
+            p=self.bin/name;p.write_text(body);p.chmod(0o755)
+        self.state=self.root/"state"
+        self.env=dict(os.environ,PATH=str(self.bin)+":"+os.environ["PATH"],GUILDSYNC_UPDATE_STATE_DIR=str(self.state),MOCK_LOG=str(self.log),MOCK_HEAD=str(self.head),CANDIDATE=NEW,OLD_SHA=OLD,CI_OK="1")
+    def run_update(self,**flags):
+        return subprocess.run(["bash",str(SCRIPT)],env=dict(self.env,**flags),text=True,capture_output=True,timeout=15)
+    def test_skip_untested(self):
+        r=self.run_update(CI_OK="0")
+        self.assertEqual(r.returncode,0,r.stderr)
+        self.assertNotIn("docker ",self.log.read_text())
+        self.assertEqual(self.head.read_text().strip(),OLD)
+    def test_success_and_backup(self):
+        r=self.run_update(BOT="1")
+        self.assertEqual(r.returncode,0,r.stderr)
+        self.assertEqual(self.head.read_text().strip(),NEW)
+        self.assertEqual(len(list((self.state/"backups").glob("calendar-*.db"))),1)
+        self.assertIn("build guildsync discord-bot",self.log.read_text())
+    def test_failed_build_restores_checkout(self):
+        r=self.run_update(BUILD_FAIL="1")
+        self.assertNotEqual(r.returncode,0)
+        self.assertEqual(self.head.read_text().strip(),OLD)
+        self.assertEqual((self.state/"failed").read_text().strip(),NEW)
+        self.assertIn("up -d --no-build --force-recreate guildsync",self.log.read_text())
+        self.log.write_text("")
+        r=self.run_update()
+        self.assertEqual(r.returncode,0,r.stderr)
+        self.assertNotIn("docker ",self.log.read_text())
+    def test_backup_failure_prevents_update(self):
+        r=self.run_update(BACKUP_FAIL="1")
+        self.assertNotEqual(r.returncode,0)
+        self.assertEqual(self.head.read_text().strip(),OLD)
+        self.assertNotIn(" build ",self.log.read_text())
