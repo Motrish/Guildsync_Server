@@ -1,5 +1,6 @@
 """Guildsync v0.3 portal. All read and write permissions are enforced server-side."""
 import datetime as dt
+import calendar
 import hashlib
 import hmac
 import json
@@ -376,6 +377,24 @@ def install(app, connect, valid):
             if request.form.get("delete")=="1":
                 db.execute("DELETE FROM ginvite_rosters WHERE guild_id=?",(gid,))
         return redirect(url_for("portal.settings",gid=gid))
+    @bp.get("/guild/<gid>/month")
+    def month_page(gid):
+        obj=guild(gid)
+        if not can_view(obj):abort(404)
+        today=dt.datetime.now(ZoneInfo(obj["timezone"])).date()
+        try:
+            month=dt.date.fromisoformat(request.args.get("month",today.strftime("%Y-%m"))+"-01")
+            if not 1901<=month.year<=9998:raise ValueError()
+        except ValueError:abort(400)
+        data=snapshot(obj,owner(obj))
+        by_day={}
+        for e in data["events"]:
+            by_day.setdefault(e["startTime"][:10],[]).append(e)
+        weeks=[[dict(date=d,events=by_day.get(d.isoformat(),[])) for d in week] for week in calendar.Calendar(firstweekday=0).monthdatescalendar(month.year,month.month)]
+        previous=(month-dt.timedelta(days=1)).strftime("%Y-%m")
+        following=(month+dt.timedelta(days=32)).replace(day=1).strftime("%Y-%m")
+        labels=["Januar","Februar","März","April","Mai","Juni","Juli","August","September","Oktober","November","Dezember"]
+        return render_template("portal.html",view="month",guild=obj,month=month,month_label=labels[month.month-1]+" "+str(month.year),weeks=weeks,today=today,previous=previous,following=following,manage=owner(obj))
     @bp.get("/guild/<gid>")
     def guild_page(gid):
         obj=guild(gid)
