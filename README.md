@@ -61,3 +61,30 @@ News establishes a baseline on the first scan, without replaying existing events
 Use /rezept suche:Arkanitbarren, or in the configured channel ask "Wer kann Arkanitbarren?" / "Wer stellt Runenstofftasche her?". A local regex and fuzzy name matcher searches cached recipe/item names and IDs, with a per-user cooldown. No LLM service, no chat archive, no raw message forwarding. Results only come from the mapped WoW guild. Names depend on the catalog and Ginvite data.
 
 Main/twink relationships come from Ginvite records.M.m and the separately timestamped records.B links. Guild roster rows nest twinks under known mains; unresolved or cyclic links remain separate. Raid roles are read from records.M.ro (T/H/D, including combinations), never guessed from class. Character class icons are shown where class metadata is available. Event role visibility is separately configurable. Existing character exports gain the new fields even when their snapshot timestamp is unchanged.
+
+## Automatic server updates (Linux/systemd Docker host)
+
+Install the updater once in a **root-owned production checkout** of the public GitHub repository, on branch main. Requires systemd, git, Docker Compose, Python 3 and flock (util-linux). The web service and, if desired, the Discord service must already be deployed. Do not mount the Docker socket inside the web application.
+
+```bash
+cd Guildsync_Server
+git pull --ff-only
+docker compose --profile discord up -d --build
+sudo bash scripts/install-auto-update.sh
+```
+
+Omit `--profile discord` if you do not use the bot. The timer checks GitHub every two minutes and only deploys the current fast-forward main commit after its push-triggered Server CI run succeeds. It preserves .env, Docker volumes and the running/disabled state of the optional Discord service. Before deploying it stores a consistent SQLite online backup (permissions 0600) in /var/lib/guildsync-auto-update/backups/. Recent backups are kept for at least 14 days; retain independent off-host backups as well. The updater builds images before recreating the services, then verifies /health and running container state. On failure it restores the prior checkout and image tags and blocks that failed commit until a new commit arrives. It does not roll back database writes or automatically reverse schema changes. The bot's live Discord authentication is not verified by the health check. Do not perform concurrent manual Git operations/deployments while the timer is active.
+
+```bash
+systemctl list-timers guildsync-auto-update.timer
+journalctl -u guildsync-auto-update.service -f
+# Run a check now:
+sudo systemctl start guildsync-auto-update.service
+# Disable automatic deployment:
+sudo systemctl disable --now guildsync-auto-update.timer
+# Retry a previously failed commit after resolving its cause:
+sudo rm -f /var/lib/guildsync-auto-update/failed
+sudo systemctl start guildsync-auto-update.service
+```
+
+The updater uses outbound GitHub access, no webhook, no GitHub credentials and no privileged updater inside Docker. Only trusted maintainers should have write access to main: a successful CI build is not a security review. A host interruption during deployment or a failed rollback can require manual recovery. The mock-host tests exercise CI gating, backups and rollback decisions, not a real Docker production deployment.
