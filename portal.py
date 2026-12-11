@@ -285,13 +285,12 @@ def install(app, connect, valid):
         if not can_view(obj): return []
         gid=obj["id"]; privileged=owner(obj)
         result=[("overview","Übersicht",url_for("portal.guild_overview",gid=gid))]
-        for module in ("community","onboarding","achievements","groups"):
+        for module in ("community","groups"):
             if privileged or module_visible(obj,module):
                 result.append((module,MODULES[module][0],url_for("portal.module_page",gid=gid,module=module)))
         result.append(("guild","Kalender",url_for("portal.guild_page",gid=gid)))
         if privileged or module_visible(obj,"loot"):result.append(("loot",MODULES["loot"][0],url_for("portal.module_page",gid=gid,module="loot")))
         if privileged or roster_visible(obj):result.append(("roster","Mitglieder",url_for("portal.roster_page",gid=gid)))
-        if privileged or module_visible(obj,"members"):result.append(("members",MODULES["members"][0],url_for("portal.module_page",gid=gid,module="members")))
         if privileged or recipes_visible(obj):result.append(("recipes","Rezepte & Berufe",url_for("portal.recipe_page",gid=gid)))
         if privileged or module_visible(obj,"wishlist"):result.append(("wishlist",MODULES["wishlist"][0],url_for("portal.module_page",gid=gid,module="wishlist")))
         if privileged:result.append(("settings","Einstellungen",url_for("portal.settings",gid=gid)))
