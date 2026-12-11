@@ -87,6 +87,9 @@
   document.addEventListener("focusin",e=>{const t=targetOf(e);if(t)show(t);});
   document.addEventListener("focusout",e=>{if(active===targetOf(e)&&!pinned)hide();});
   document.addEventListener("click",e=>{const t=targetOf(e);if(!t)return;
+    if(t.classList.contains("craft-ref")&&lastPointer!=="touch"){
+      e.preventDefault();e.stopPropagation();const details=t.closest("details");if(details)details.open=!details.open;show(t);return;
+    }
     if(t.tagName==="BUTTON"||lastPointer==="touch"){e.preventDefault();e.stopPropagation();if(active===t&&pinned)hide();else show(t,true);}
   });
   document.addEventListener("keydown",e=>{if(e.key==="Escape")hide();});
