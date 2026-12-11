@@ -12,7 +12,7 @@ echo "git $*" >> "$MOCK_LOG"
 case "$1" in
  branch) echo main;;
  status) if [[ "${DIRTY:-0}" == 1 ]]; then echo " M app.py"; fi;;
- remote) echo https://github.com/Motrish/Guildsync_Server.git;;
+ remote) echo "${ORIGIN:-https://github.com/Motrish/Guildwatch_Server.git}";;
  rev-parse) if [[ "$2" == HEAD ]]; then cat "$MOCK_HEAD"; else echo "$CANDIDATE"; fi;;
  fetch|merge-base) ;;
  -c) echo "$CANDIDATE" > "$MOCK_HEAD";;
@@ -61,6 +61,10 @@ class HostUpdaterTests(unittest.TestCase):
         self.env=dict(os.environ,PATH=str(self.bin)+":"+os.environ["PATH"],GUILDSYNC_UPDATE_STATE_DIR=str(self.state),MOCK_LOG=str(self.log),MOCK_HEAD=str(self.head),CANDIDATE=NEW,OLD_SHA=OLD,CI_OK="1")
     def run_update(self,**flags):
         return subprocess.run(["bash",str(SCRIPT)],env=dict(self.env,**flags),text=True,capture_output=True,timeout=15)
+    def test_legacy_origin(self):
+        r=self.run_update(ORIGIN="https://github.com/Motrish/Guildsync_Server.git")
+        self.assertEqual(r.returncode,0,r.stderr)
+        self.assertEqual(self.head.read_text().strip(),NEW)
     def test_skip_untested(self):
         r=self.run_update(CI_OK="0")
         self.assertEqual(r.returncode,0,r.stderr)

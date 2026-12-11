@@ -1,4 +1,4 @@
-# Guildsync Server v0.3
+# Guildwatch Server v0.3
 
 Public and private guild portal, owner accounts, scoped upload keys and subscribable iCalendar feeds.
 
@@ -54,7 +54,7 @@ docker compose --profile discord up -d --build
 docker compose logs -f discord-bot
 ```
 
-The optional profile runs exactly one bot process, sharing the persistent calendar volume. Do not start multiple replicas. Without the profile, the website continues operating without a Discord token. In guild settings, a platform administrator assigns the Discord server ID. The guild owner then enters news, raid and recipe text-channel IDs and explicitly activates the integration and desired news types. The bot checks that each channel is on the assigned Discord server. Discord membership and channel permissions are separate from Guildsync web visibility. Only select trusted channels: enabled news shares loot and character names, enabled roster display shares event participants, and recipe queries return crafter names. No web login credentials or upload keys are sent to Discord.
+The optional profile runs exactly one bot process, sharing the persistent calendar volume. Do not start multiple replicas. Without the profile, the website continues operating without a Discord token. In guild settings, a platform administrator assigns the Discord server ID. The guild owner then enters news, raid and recipe text-channel IDs and explicitly activates the integration and desired news types. The bot checks that each channel is on the assigned Discord server. Discord membership and channel permissions are separate from Guildwatch web visibility. Only select trusted channels: enabled news shares loot and character names, enabled roster display shares event participants, and recipe queries return crafter names. No web login credentials or upload keys are sent to Discord.
 
 News establishes a baseline on the first scan, without replaying existing events or loot. Subsequent new records are posted once under normal operation. Discord delivery and database acknowledgement are not atomic; a process crash immediately after posting may repeat a news post. Raid messages are read-only embeds; up to 25 upcoming visible events are maintained, with edits in place when data changes. Removed, hidden or disabled event posts are deleted if the bot still has access. Historical news is not recalled. No signup buttons or native calendar writes. Large rosters are truncated in the embeds. Bot checks snapshots every 30 seconds; actual freshness depends on WoW writing SavedVariables and the uploader completing a sync.
 
@@ -67,7 +67,7 @@ Main/twink relationships come from Ginvite records.M.m and the separately timest
 Install the updater once in a **root-owned production checkout** of the public GitHub repository, on branch main. Requires systemd, git, Docker Compose, Python 3 and flock (util-linux). The web service and, if desired, the Discord service must already be deployed. Do not mount the Docker socket inside the web application.
 
 ```bash
-cd Guildsync_Server
+cd Guildwatch_Server
 git pull --ff-only
 docker compose --profile discord up -d --build
 sudo bash scripts/install-auto-update.sh
@@ -88,3 +88,6 @@ sudo systemctl start guildsync-auto-update.service
 ```
 
 The updater uses outbound GitHub access, no webhook, no GitHub credentials and no privileged updater inside Docker. Only trusted maintainers should have write access to main: a successful CI build is not a security review. A host interruption during deployment or a failed rollback can require manual recovery. The mock-host tests exercise CI gating, backups and rollback decisions, not a real Docker production deployment.
+
+## Rebranding and domain migration
+Guildwatch is the public name. Existing `guildsync` Compose service names, environment variables, SQLite data, calendar UIDs and host updater state are intentionally retained. Do not rename the production checkout directory or Compose project without a separate volume migration. Update the existing checkout remote using `git remote set-url origin https://github.com/Motrish/Guildwatch_Server.git`. The updated updater also accepts legacy origin URLs. Keep the existing HTTPS address until the new domain and TLS are configured; set `GUILDSYNC_PUBLIC_URL` to the new public URL only after it is live. Keep the old URL available for existing clients and subscriptions. Discord application display name and avatar are managed in the Discord Developer Portal.
