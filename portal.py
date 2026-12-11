@@ -411,9 +411,22 @@ def install(app, connect, valid):
     def ginvite_roster(obj):
         if not can_view(obj) or not (owner(obj) or roster_visible(obj)): return None
         row=one("SELECT exported,payload FROM ginvite_rosters WHERE guild_id=?",(obj["id"],))
-        if not row: return None
-        characters=json.loads(row["payload"])
-        return dict(exportedAt=row["exported"],characters=characters,groups=group_characters(characters))
+        calendar_row=one("SELECT exported,payload FROM snapshots WHERE realm=? COLLATE NOCASE AND guild=? COLLATE NOCASE",(obj["realm"],obj["name"]))
+        native=json.loads(calendar_row["payload"]).get("guildMembers",[]) if calendar_row else []
+        if not row and not native:return None
+        characters=json.loads(row["payload"]) if row else []
+        by_name={p["name"].casefold():p for p in characters}
+        for member in native:
+            key=member["name"].casefold()
+            p=by_name.get(key)
+            if p is None:
+                p=dict(name=member["name"],role="",specialization="",main="")
+                by_name[key]=p
+                characters.append(p)
+            p["classToken"]=member["classToken"]
+            if not p.get("level") or calendar_row["exported"]>=(row["exported"] if row else 0):
+                p["level"]=member["level"]
+        return dict(exportedAt=max(row["exported"] if row else 0,calendar_row["exported"] if native else 0),characters=characters,groups=group_characters(characters))
     @bp.get("/guild/<gid>/roster")
     def roster_page(gid):
         obj=guild(gid)
@@ -594,8 +607,15 @@ def install(app, connect, valid):
             old=db.execute("SELECT exported,payload FROM snapshots WHERE realm=? AND guild=?",(k["realm"],k["name"])).fetchone()
             if old and data["exportedAt"]<=old[0]:
                 return jsonify(accepted=False,events=len(data["events"]),reason="stale")
+            if "guildMembers" in data:
+                data["guildMembers"]=[{key:p[key] for key in ("name","level","classToken")} for p in data["guildMembers"]]
             if old:
-                by_id={e["id"]:e for e in json.loads(old[1])["events"]}
+                old_data=json.loads(old[1])
+                # Keep previously observed class metadata when a client cannot read the roster.
+                previous_members={p["name"].casefold():p for p in old_data.get("guildMembers",[])}
+                previous_members.update({p["name"].casefold():p for p in data.get("guildMembers",[])})
+                if previous_members:data["guildMembers"]=list(previous_members.values())[:5000]
+                by_id={e["id"]:e for e in old_data["events"]}
                 for e in data["events"]:
                     previous=by_id.get(e["id"],{})
                     if not e.get("participantsComplete") and previous.get("participantsComplete"):
