@@ -35,3 +35,29 @@ The crafting page uses a compact two-column layout inspired by the documented Gi
 New overview, month calendar, community, onboarding, achievement, saved group plans, loot, wishlist and member activity pages. The additional desktop Ginvite views option imports only selected fields from guilds[].news, joined, and records.H/P/L/W/X. Each module has a separate visibility toggle and deletion control, private by default. Existing event, roster and recipe permissions are retained. The module data is a cached read-only view, not live online status, group matching, in-game invites, personal goal tracking, loot council, or officer actions. Unknown Ginvite fields and private profiles are intentionally not interpreted. To stop further uploads, disable the extra-view option in each uploader or revoke its upload key before deleting stored data.
 
 Update server before client: git pull && docker compose up -d --build. Existing SQLite data is retained. The exact Ginvite source code and full screenshots were not available during this implementation; the layout uses the documented feature descriptions and observed SavedVariables structure rather than copying the original GUI.
+
+## Optional Discord integration
+
+One application/bot for the platform. Create it at https://discord.com/developers/applications and install it on the guild Discord server with bot and applications.commands scopes. Give the bot View Channel, Send Messages, Embed Links and Read Message History permissions in the desired text channels. Administrator permission is not required. Enable Developer Mode in Discord to copy server and channel IDs. For free-text questions also enable Message Content Intent in the Developer Portal (subject to Discord approval requirements for larger apps). The /rezept slash command works without Message Content Intent.
+
+In the server's .env (do not commit or expose it):
+
+```dotenv
+DISCORD_BOT_TOKEN=your-discord-bot-token
+DISCORD_MESSAGE_CONTENT=1
+GUILDSYNC_PUBLIC_URL=https://guildsync.motrish.de
+```
+
+```bash
+git pull
+docker compose --profile discord up -d --build
+docker compose logs -f discord-bot
+```
+
+The optional profile runs exactly one bot process, sharing the persistent calendar volume. Do not start multiple replicas. Without the profile, the website continues operating without a Discord token. In guild settings, a platform administrator assigns the Discord server ID. The guild owner then enters news, raid and recipe text-channel IDs and explicitly activates the integration and desired news types. The bot checks that each channel is on the assigned Discord server. Discord membership and channel permissions are separate from Guildsync web visibility. Only select trusted channels: enabled news shares loot and character names, enabled roster display shares event participants, and recipe queries return crafter names. No web login credentials or upload keys are sent to Discord.
+
+News establishes a baseline on the first scan, without replaying existing events or loot. Subsequent new records are posted once under normal operation. Discord delivery and database acknowledgement are not atomic; a process crash immediately after posting may repeat a news post. Raid messages are read-only embeds; up to 25 upcoming visible events are maintained, with edits in place when data changes. Removed, hidden or disabled event posts are deleted if the bot still has access. Historical news is not recalled. No signup buttons or native calendar writes. Large rosters are truncated in the embeds. Bot checks snapshots every 30 seconds; actual freshness depends on WoW writing SavedVariables and the uploader completing a sync.
+
+Use /rezept suche:Arkanitbarren, or in the configured channel ask "Wer kann Arkanitbarren?" / "Wer stellt Runenstofftasche her?". A local regex and fuzzy name matcher searches cached recipe/item names and IDs, with a per-user cooldown. No LLM service, no chat archive, no raw message forwarding. Results only come from the mapped WoW guild. Names depend on the catalog and Ginvite data.
+
+Main/twink relationships come from Ginvite records.M.m and the separately timestamped records.B links. Guild roster rows nest twinks under known mains; unresolved or cyclic links remain separate. Raid roles are read from records.M.ro (T/H/D, including combinations), never guessed from class. Character class icons are shown where class metadata is available. Event role visibility is separately configurable. Existing character exports gain the new fields even when their snapshot timestamp is unchanged.
