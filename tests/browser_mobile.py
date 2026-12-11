@@ -15,7 +15,7 @@ with connect() as db:
     db.execute("INSERT INTO ginvite_visibility VALUES ('g1',1)")
     db.execute("INSERT INTO recipe_visibility VALUES ('g1',1)")
     db.execute("INSERT INTO raid_role_visibility VALUES ('g1',1)")
-    for module in ("loot","community","onboarding","achievements"):
+    for module in ("loot","community","groups"):
         db.execute("INSERT INTO guild_view_visibility VALUES (?,?,1)",("g1",module))
         entry=dict(title="Eintrag",character="VeryLongMainCharacterName Example",detail="VeryLongMainCharacterName Example hat etwas erreicht.",timestamp=stamp,itemId=2840 if module=="loot" else 0,classToken="PALADIN",value=1)
         db.execute("INSERT INTO guild_view_data VALUES (?,?,?,?)",("g1",module,stamp,json.dumps([entry])))
@@ -64,7 +64,7 @@ try:
             assert page.locator("[data-member-empty]").is_visible()
             page.locator("[data-member-reset]").click()
             assert not twink.is_visible()
-            for module in ("loot","community","onboarding","achievements"):
+            for module in ("loot","community","groups"):
                 visit("/guild/g1/modules/"+module)
             visit("/guild/g1/modules/loot")
             columns=page.locator(".loot-columns").evaluate("(e)=>getComputedStyle(e).gridTemplateColumns.split(' ').length")
