@@ -17,7 +17,28 @@ from guild_views import MODULES, clean_views
 from characters import CLASSES, group_characters, role_labels
 from discord_support import SCHEMA as DISCORD_SCHEMA, snowflake
 
+REGIONS=("EU","US","KR","TW","CN")
+RULESETS=("PvE","PvP","RP-PvE","RP-PvP","Hardcore")
+FACTIONS=("Alliance","Horde")
+
+def realm_identity(region,ruleset,faction):
+    if region in REGIONS and ruleset in RULESETS and faction in FACTIONS:
+        return "Forever:"+region+":"+ruleset+":"+faction
+    return None
+
+def realm_parts(value):
+    parts=value.split(":")
+    if len(parts)==4 and parts[0]=="Forever" and realm_identity(*parts[1:])==value:
+        return dict(region=parts[1],ruleset=parts[2],faction=parts[3])
+    return dict(region="",ruleset="",faction="")
+
+def realm_label(value):
+    p=realm_parts(value)
+    if not p["ruleset"]:return "Forever · noch nicht erkannt" if value=="Forever" else value
+    return " · ".join((p["region"],p["ruleset"],"Allianz" if p["faction"]=="Alliance" else "Horde"))
+
 def install(app, connect, valid):
+    app.jinja_env.filters['realm_label']=realm_label
     bp = Blueprint("portal", __name__)
     with connect() as db:
         db.executescript("""
@@ -235,8 +256,8 @@ def install(app, connect, valid):
         require_login()
         rate("guild:"+str(g.user["id"]),20,3600)
         name=request.form.get("name","").strip()
-        realm=request.form.get("realm","Forever").strip()
-        if not 1<=len(name)<=200 or not 1<=len(realm)<=200: abort(400)
+        realm=realm_identity(request.form.get("region"),request.form.get("ruleset"),request.form.get("faction"))
+        if not 1<=len(name)<=200 or not realm: abort(400,"Region, Regelwerk und Fraktion auswählen.")
         gid=secrets.token_urlsafe(15)
         try:
             with connect() as db:
@@ -526,7 +547,7 @@ def install(app, connect, valid):
     @bp.get("/api/v1/sync/status")
     def sync_status():
         k=bearer()
-        return jsonify(guild=k["name"],realm=k["realm"],guildId=k["guild_id"])
+        return jsonify(guild=k["name"],realm=k["realm"],guildId=k["guild_id"],**realm_parts(k["realm"]))
     @bp.post("/api/v1/sync/ginvite")
     def upload_ginvite():
         k=bearer()
@@ -564,6 +585,8 @@ def install(app, connect, valid):
         with connect() as db:
             db.execute("BEGIN IMMEDIATE")
             if not db.execute("SELECT 1 FROM guild_keys WHERE id=? AND revoked=0",(k["id"],)).fetchone(): abort(401)
+            current=db.execute("SELECT realm,name FROM guilds WHERE id=? AND approved=1",(k["guild_id"],)).fetchone()
+            if not current or (data["realm"].casefold(),data["guild"].casefold())!=(current[0].casefold(),current[1].casefold()):abort(403)
             previous=db.execute("SELECT exported,payload FROM ginvite_rosters WHERE guild_id=?",(k["guild_id"],)).fetchone()
             upgrade=False
             if previous:
@@ -598,15 +621,33 @@ def install(app, connect, valid):
         k=bearer()
         data=request.get_json(silent=True)
         if not valid(data): return jsonify(error="Invalid schema v1 snapshot"),400
-        if (data["guild"].casefold(),data["realm"].casefold())!=(k["name"].casefold(),k["realm"].casefold()): abort(403)
         # Bind writes to the registered guild, never to client-controlled names.
-        data["guild"],data["realm"]=k["name"],k["realm"]
+        incoming=realm_identity(data.get("region"),data.get("ruleset"),data.get("faction"))
         with connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            if not db.execute("SELECT 1 FROM guild_keys WHERE id=? AND revoked=0",(k["id"],)).fetchone(): abort(401)
-            old=db.execute("SELECT exported,payload FROM snapshots WHERE realm=? AND guild=?",(k["realm"],k["name"])).fetchone()
+            bound=db.execute("SELECT g.realm,g.name FROM guild_keys k JOIN guilds g ON g.id=k.guild_id WHERE k.id=? AND k.revoked=0 AND g.approved=1",(k["id"],)).fetchone()
+            if not bound:abort(401)
+            storage_realm,name=bound
+            if data["guild"].casefold()!=name.casefold():abort(403)
+            if realm_parts(storage_realm)["ruleset"]:
+                if incoming!=storage_realm or data["realm"] not in ("Forever",storage_realm):abort(403,"Regelwerk, Region oder Fraktion stimmt nicht mit der Gilde überein.")
+            elif data["realm"].casefold()!=storage_realm.casefold():abort(403)
+            old=db.execute("SELECT exported,payload FROM snapshots WHERE realm=? AND guild=?",(storage_realm,name)).fetchone()
+            if storage_realm=="Forever" and incoming and (not old or data["exportedAt"]>=old[0]):
+                conflict=db.execute("SELECT id FROM guilds WHERE realm=? AND name=? AND id<>?",(incoming,name,k["guild_id"])).fetchone()
+                orphan=db.execute("SELECT 1 FROM snapshots WHERE realm=? AND guild=?",(incoming,name)).fetchone()
+                if conflict or orphan:abort(409,"Gilde mit dieser Realm-Identität existiert bereits.")
+                db.execute("UPDATE guilds SET realm=? WHERE id=?",(incoming,k["guild_id"]))
+                if old:
+                    previous=json.loads(old[1])
+                    previous["realm"]=incoming
+                    previous.update(realm_parts(incoming))
+                    db.execute("UPDATE snapshots SET realm=?,payload=? WHERE realm=? AND guild=?",(incoming,json.dumps(previous,ensure_ascii=False),storage_realm,name))
+                storage_realm=incoming
+            data["guild"],data["realm"]=name,storage_realm
+            if realm_parts(storage_realm)["ruleset"]:data.update(realm_parts(storage_realm))
             if old and data["exportedAt"]<=old[0]:
-                return jsonify(accepted=False,events=len(data["events"]),reason="stale")
+                return jsonify(accepted=False,events=len(data["events"]),reason="stale",realm=storage_realm,**realm_parts(storage_realm))
             if "guildMembers" in data:
                 data["guildMembers"]=[{key:p[key] for key in ("name","level","classToken")} for p in data["guildMembers"]]
             if old:
@@ -622,9 +663,9 @@ def install(app, connect, valid):
                         e["participants"]=previous["participants"]
                         e["participantsComplete"]=True
                         e["participantsStale"]=True
-            db.execute("INSERT INTO snapshots VALUES (?,?,?,?) ON CONFLICT(realm,guild) DO UPDATE SET exported=excluded.exported,payload=excluded.payload",(k["realm"],k["name"],data["exportedAt"],json.dumps(data,ensure_ascii=False)))
+            db.execute("INSERT INTO snapshots VALUES (?,?,?,?) ON CONFLICT(realm,guild) DO UPDATE SET exported=excluded.exported,payload=excluded.payload",(storage_realm,name,data["exportedAt"],json.dumps(data,ensure_ascii=False)))
             db.execute("UPDATE guild_keys SET used=? WHERE id=?",(int(time.time()),k["id"]))
-        return jsonify(accepted=True,events=len(data["events"]))
+        return jsonify(accepted=True,events=len(data["events"]),realm=storage_realm,**realm_parts(storage_realm))
     @bp.get("/api/v1/events")
     def api_events():
         return jsonify(snapshots=[snapshot(obj,owner(obj)) for obj in rows("SELECT * FROM guilds WHERE approved=1 AND visibility='public' ORDER BY name")])
