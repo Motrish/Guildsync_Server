@@ -9,7 +9,7 @@ class PortalTest(unittest.TestCase):
     def setUp(self):
         app.config.update(TESTING=True,SESSION_COOKIE_SECURE=False)
         with connect() as db:
-            for table in ("ginvite_crafters","recipe_visibility","recipe_catalog","ginvite_rosters","ginvite_visibility","personal_feeds","hidden_events","members","guild_keys","guilds","users","attempts","snapshots"):
+            for table in ("guild_view_data","guild_view_visibility","item_catalog","ginvite_crafters","recipe_visibility","recipe_catalog","ginvite_rosters","ginvite_visibility","personal_feeds","hidden_events","members","guild_keys","guilds","users","attempts","snapshots"):
                 db.execute("DELETE FROM "+table)
             db.execute("INSERT INTO users(id,username,password,admin) VALUES (1,'leader',?,1)",(generate_password_hash("test-password-123"),))
             db.execute("INSERT INTO guilds(id,realm,name,owner,approved,visibility,calendar,names,statuses) VALUES ('g1','Forever','Guild A',1,1,'public',1,1,1)")
@@ -91,6 +91,34 @@ class PortalTest(unittest.TestCase):
         self.assertEqual(self.c.get("/guild/g2/recipes").status_code,404)
         with connect() as db: db.execute("UPDATE guilds SET visibility='private' WHERE id='g1'")
         self.assertEqual(self.c.get("/guild/g1/recipes").status_code,404)
+    def test_extended_views_and_assets(self):
+        stamp=int(time.time())
+        data=dict(schemaVersion=1,guild="Guild A",realm="Forever",exportedAt=stamp,characters=[dict(name="Example",level=60)],guildViews={"wishlist":[dict(title="Wunschitem",character="Example",detail="",timestamp=stamp,itemId=2840,classToken="",value=0,private="discard")]})
+        def send(payload,key="upload-key"):
+            return self.c.post("/api/v1/sync/ginvite",json=payload,headers={"Authorization":"Bearer "+key})
+        self.assertEqual(send(data,"read-key").status_code,401)
+        self.assertEqual(send(dict(data,guild="Guild B")).status_code,403)
+        self.assertEqual(send(dict(data,guildViews={"private":[]})).status_code,400)
+        self.assertTrue(send(data).json["accepted"])
+        self.assertEqual(self.c.get("/guild/g1/modules/wishlist").status_code,404)
+        with connect() as db:
+            db.execute("INSERT INTO guild_view_visibility VALUES ('g1','wishlist',1)")
+            db.execute("INSERT INTO item_catalog VALUES (2840,'Kupferbarren','Copper Bar','inv_ingot_02',1)")
+            self.assertNotIn("discard",db.execute("SELECT payload FROM guild_view_data").fetchone()[0])
+        page=self.c.get("/guild/g1/modules/wishlist?q=kupfer")
+        self.assertEqual(page.status_code,200)
+        self.assertIn("Kupferbarren",page.get_data(as_text=True))
+        self.assertIn("/assets/wow/inv_ingot_02.jpg",page.get_data(as_text=True))
+        self.assertEqual(self.c.get("/assets/wow/inv_ingot_02.jpg").status_code,200)
+        self.assertEqual(self.c.get("/assets/wow/classicon_mage.jpg").status_code,200)
+        self.assertEqual(self.c.get("/assets/wow/arbitrary.jpg").status_code,404)
+        self.assertEqual(self.c.get("/guild/g2/modules/wishlist").status_code,404)
+        self.assertEqual(self.c.get("/guild/g1/overview").status_code,200)
+        self.upload()
+        self.assertIn("Test raid",self.c.get("/guild/g1/month?month=2099-12").get_data(as_text=True))
+        self.login()
+        self.assertEqual(self.c.get("/guild/g1/settings").status_code,200)
+        self.assertEqual(self.c.get("/guild/g1/modules/achievements").status_code,200)
     def test_personal_feed(self):
         self.upload()
         self.login()
