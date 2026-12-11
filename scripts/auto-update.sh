@@ -3,7 +3,7 @@
 set -Eeuo pipefail
 umask 077
 cd -- "$(dirname -- "$(realpath "$0")")/.."
-state=/var/lib/guildsync-auto-update
+state="${GUILDSYNC_UPDATE_STATE_DIR:-/var/lib/guildsync-auto-update}"
 mkdir -p "$state/backups"
 exec 9>"$state/lock"
 flock -n 9 || exit 0
