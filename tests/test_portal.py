@@ -9,7 +9,7 @@ class PortalTest(unittest.TestCase):
     def setUp(self):
         app.config.update(TESTING=True,SESSION_COOKIE_SECURE=False)
         with connect() as db:
-            for table in ("discord_raid_posts","discord_baseline","discord_seen","discord_config","raid_role_visibility","guild_view_data","guild_view_visibility","item_catalog","ginvite_crafters","recipe_visibility","recipe_catalog","ginvite_rosters","ginvite_visibility","personal_feeds","hidden_events","members","guild_keys","guilds","users","attempts","snapshots"):
+            for table in ("discord_raid_posts","discord_baseline","discord_seen","discord_config","raid_role_visibility","guild_view_data","guild_view_visibility","item_tooltips","item_catalog","ginvite_crafters","recipe_visibility","recipe_catalog","ginvite_rosters","ginvite_visibility","personal_feeds","hidden_events","members","guild_keys","guilds","users","attempts","snapshots"):
                 db.execute("DELETE FROM "+table)
             db.execute("INSERT INTO users(id,username,password,admin) VALUES (1,'leader',?,1)",(generate_password_hash("test-password-123"),))
             db.execute("INSERT INTO guilds(id,realm,name,owner,approved,visibility,calendar,names,statuses) VALUES ('g1','Forever','Guild A',1,1,'public',1,1,1)")
@@ -86,6 +86,9 @@ class PortalTest(unittest.TestCase):
         self.assertEqual(page.status_code,200)
         self.assertIn("Kupfer verhütten",page.get_data(as_text=True))
         self.assertIn("Crafter",page.get_data(as_text=True))
+        self.assertIn('data-wow-item="2840"',page.get_data(as_text=True))
+        self.assertIn('width="28" height="28"',page.get_data(as_text=True))
+        self.assertIn('data-wow-character="Crafter"',page.get_data(as_text=True))
         self.assertNotIn("Kupfer verhütten",self.c.get("/guild/g1/recipes?q=unmatched").get_data(as_text=True))
         self.assertIn("Kupfer verhütten",self.c.get("/guild/g1/recipes?q=Smelt").get_data(as_text=True))
         self.assertEqual(self.c.get("/guild/g2/recipes").status_code,404)
@@ -146,6 +149,33 @@ class PortalTest(unittest.TestCase):
         with connect() as db:
             d=db.execute("SELECT server_id,enabled,news_channel FROM discord_config WHERE guild_id='g1'").fetchone()
             self.assertEqual(d,(server,1,channel))
+    def test_tooltip_markup_and_native_classes(self):
+        stamp=int(time.time())
+        data=dict(self.payload,exportedAt=stamp,guildMembers=[dict(name="Example",level=60,classToken="PRIEST",officerNote="must-not-store")])
+        self.assertEqual(self.upload(payload=dict(data,guildMembers=[dict(name="Example",level=60,classToken="FAKE")])).status_code,400)
+        self.assertEqual(self.upload(payload=data).status_code,200)
+        self.assertNotIn("guildMembers",self.c.get("/api/v1/guilds/g1/events").json)
+        self.assertEqual(self.c.get("/guild/g1/roster").status_code,404)
+        self.login()
+        html=self.c.get("/guild/g1/roster").get_data(as_text=True)
+        self.assertIn('data-wow-character="Example"',html)
+        self.assertIn('data-wow-class-label="Priester"',html)
+        self.assertIn('width="20" height="20"',html)
+        self.assertIn("wow-tooltips.css?v=",html)
+        self.assertIn("wow-tooltips.js?v=",html)
+        self.assertNotIn("must-not-store",html)
+        with connect() as db:
+            self.assertNotIn("must-not-store",db.execute("SELECT payload FROM snapshots WHERE guild='Guild A'").fetchone()[0])
+            db.execute("INSERT INTO item_catalog VALUES (2840,'Kupferbarren','Copper Bar','inv_ingot_02',1)")
+            db.execute("INSERT INTO item_tooltips VALUES (?,?,?)",(2840,stamp,'{"id":2840,"name":"Kupferbarren","quality":1,"lines":[{"t":"Handwerksmaterial","r":"","c":"","k":""}],"notes":[]}'))
+        tip=self.c.get("/assets/wow/item/2840/tooltip")
+        self.assertEqual(tip.status_code,200)
+        self.assertEqual(tip.json["lines"][0]["t"],"Handwerksmaterial")
+        self.assertEqual(self.c.get("/assets/wow/item/999999999/tooltip").status_code,404)
+        from wow_assets import clean_tooltip
+        value=clean_tooltip(dict(id=2840,name="Example",q=2,lines=[dict(t="<script>test</script>",r="right",c="not-css",k="unknown")]),2840)
+        self.assertEqual(value["lines"][0]["c"],"")
+        self.assertEqual(value["lines"][0]["k"],"")
     def test_personal_feed(self):
         self.upload()
         self.login()
