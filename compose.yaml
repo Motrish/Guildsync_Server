@@ -8,5 +8,18 @@ services:
       GUILDSYNC_TRUST_PROXY: ${GUILDSYNC_TRUST_PROXY:-0}
     volumes:
       - calendar:/data
+  discord-bot:
+    build: .
+    profiles: ["discord"]
+    restart: unless-stopped
+    command: ["python", "discord_bot.py"]
+    environment:
+      DISCORD_BOT_TOKEN: ${DISCORD_BOT_TOKEN:-}
+      DISCORD_MESSAGE_CONTENT: ${DISCORD_MESSAGE_CONTENT:-0}
+      GUILDSYNC_PUBLIC_URL: ${GUILDSYNC_PUBLIC_URL:-https://guildsync.motrish.de}
+    volumes:
+      - calendar:/data
+    depends_on:
+      - guildsync
 volumes:
   calendar:
