@@ -14,6 +14,7 @@ from werkzeug.security import generate_password_hash, check_password_hash
 from recipes import clean_crafters, refresh_catalog, search_recipes, PROFESSIONS
 from wow_assets import initialize as initialize_assets, install_assets, refresh_items, FALLBACK
 from guild_views import MODULES, clean_views
+from characters import CLASSES, group_characters, role_labels
 
 def install(app, connect, valid):
     bp = Blueprint("portal", __name__)
@@ -26,6 +27,7 @@ def install(app, connect, valid):
         CREATE TABLE IF NOT EXISTS members (guild_id TEXT NOT NULL, user_id INTEGER NOT NULL, key_id INTEGER NOT NULL, PRIMARY KEY(guild_id,user_id));
         CREATE TABLE IF NOT EXISTS hidden_events (guild_id TEXT NOT NULL, event_id TEXT NOT NULL, PRIMARY KEY(guild_id,event_id));
         CREATE TABLE IF NOT EXISTS ginvite_rosters (guild_id TEXT PRIMARY KEY REFERENCES guilds(id), exported INTEGER NOT NULL, payload TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS raid_role_visibility (guild_id TEXT PRIMARY KEY REFERENCES guilds(id), visible INTEGER NOT NULL DEFAULT 0);
         CREATE TABLE IF NOT EXISTS guild_view_data (guild_id TEXT NOT NULL REFERENCES guilds(id), module TEXT NOT NULL, exported INTEGER NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(guild_id,module));
         CREATE TABLE IF NOT EXISTS guild_view_visibility (guild_id TEXT NOT NULL REFERENCES guilds(id), module TEXT NOT NULL, visible INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(guild_id,module));
         CREATE TABLE IF NOT EXISTS ginvite_crafters (guild_id TEXT NOT NULL REFERENCES guilds(id), character_key TEXT NOT NULL, updated INTEGER NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(guild_id,character_key));
@@ -110,12 +112,19 @@ def install(app, connect, valid):
         response.headers["Content-Security-Policy"]="default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; form-action 'self'; base-uri 'none'"
         return response
 
+    def raid_roles_visible(obj):
+        row=one("SELECT visible FROM raid_role_visibility WHERE guild_id=?",(obj["id"],))
+        return bool(row and row["visible"])
     def snapshot(obj, privileged=False):
         row=one("SELECT payload FROM snapshots WHERE realm=? COLLATE NOCASE AND guild=? COLLATE NOCASE",(obj["realm"],obj["name"]))
         data=json.loads(row["payload"]) if row else {"events":[],"exportedAt":0}
         hidden={r["event_id"] for r in rows("SELECT event_id FROM hidden_events WHERE guild_id=?",(obj["id"],))}
         now=dt.datetime.now(ZoneInfo(obj["timezone"])).replace(tzinfo=None)
         events=[]
+        role_map={}
+        if privileged or (obj["names"] and raid_roles_visible(obj)):
+            roster=one("SELECT payload FROM ginvite_rosters WHERE guild_id=?",(obj["id"],))
+            if roster: role_map={p["name"].casefold():p.get("role","") for p in json.loads(roster["payload"])}
         for e in data["events"]:
             is_hidden=e["id"] in hidden
             if not privileged and (is_hidden or (not obj["history"] and dt.datetime.fromisoformat(e["startTime"]).date()<now.date())): continue
@@ -131,6 +140,9 @@ def install(app, connect, valid):
                 if privileged or obj["names"]:
                     item["participantsComplete"]=True
                     item["participants"]=[{k:p[k] for k in ("name","class","className","status","level") if k in p and (privileged or k=="name" or (k in ("class","className") and obj["classes"]) or (k=="status" and obj["statuses"]) or (k=="level" and obj["levels"]))} for p in ps]
+                    if role_map:
+                        for p in item["participants"]:
+                            p["role"]=role_map.get(p["name"].casefold(),"")
             events.append(item)
         return dict(guild=obj["name"],realm=obj["realm"],guildId=obj["id"],exportedAt=data["exportedAt"],events=sorted(events,key=lambda e:e["startTime"]))
 
@@ -363,7 +375,8 @@ def install(app, connect, valid):
         if not can_view(obj) or not (owner(obj) or roster_visible(obj)): return None
         row=one("SELECT exported,payload FROM ginvite_rosters WHERE guild_id=?",(obj["id"],))
         if not row: return None
-        return dict(exportedAt=row["exported"],characters=json.loads(row["payload"]))
+        characters=json.loads(row["payload"])
+        return dict(exportedAt=row["exported"],characters=characters,groups=group_characters(characters))
     @bp.get("/guild/<gid>/roster")
     def roster_page(gid):
         obj=guild(gid)
@@ -411,10 +424,11 @@ def install(app, connect, valid):
             except (ZoneInfoNotFoundError,ValueError): abort(400,"Ungültige Zeitzone.")
             flags=[int(k in request.form) for k in ("description","names","counts","classes","statuses","levels","history","calendar")]
             with connect() as db:
+                db.execute("INSERT INTO raid_role_visibility VALUES (?,?) ON CONFLICT(guild_id) DO UPDATE SET visible=excluded.visible",(gid,int("raidroles" in request.form)))
                 db.execute("UPDATE guilds SET visibility=?,timezone=?,description=?,names=?,counts=?,classes=?,statuses=?,levels=?,history=?,calendar=? WHERE id=?",(visibility,timezone,*flags,gid))
             flash("Einstellungen gespeichert.")
             return redirect(url_for("portal.settings",gid=gid))
-        return render_template("portal.html",view="settings",guild=obj,data=snapshot(obj,True),roster_visible=roster_visible(obj),recipes_visible=recipes_visible(obj),module_flags=[(key,label[0],module_visible(obj,key)) for key,label in MODULES.items()],keys=rows("SELECT id,kind,label,created,used,revoked FROM guild_keys WHERE guild_id=? ORDER BY id DESC",(gid,)))
+        return render_template("portal.html",view="settings",guild=obj,data=snapshot(obj,True),roster_visible=roster_visible(obj),recipes_visible=recipes_visible(obj),raid_roles_visible=raid_roles_visible(obj),module_flags=[(key,label[0],module_visible(obj,key)) for key,label in MODULES.items()],keys=rows("SELECT id,kind,label,created,used,revoked FROM guild_keys WHERE guild_id=? ORDER BY id DESC",(gid,)))
     @bp.post("/guild/<gid>/keys")
     def create_key(gid):
         obj=manage(gid)
@@ -482,7 +496,16 @@ def install(app, connect, valid):
             if not isinstance(role,str) or len(role)>3 or any(ch not in "THD" for ch in role): abort(400)
             if not isinstance(spec,str) or len(spec)>100 or any(ord(ch)<32 for ch in spec): abort(400)
             names.add(name.casefold())
-            clean.append(dict(name=name,level=level,role=role,specialization=spec))
+            person=dict(name=name,level=level,role=role,specialization=spec)
+            if "main" in p:
+                main=p["main"]
+                if not isinstance(main,str) or len(main)>200 or any(ord(ch)<32 for ch in main):abort(400)
+                person["main"]=main if main.casefold()!=name.casefold() else ""
+            if "classToken" in p:
+                token=p["classToken"]
+                if not isinstance(token,str) or token.upper() not in CLASSES|{""}:abort(400)
+                person["classToken"]=token.upper()
+            clean.append(person)
         try:
             crafters=clean_crafters(data.get("crafters",[]))
             views=clean_views(data.get("guildViews"))
@@ -491,7 +514,27 @@ def install(app, connect, valid):
         with connect() as db:
             db.execute("BEGIN IMMEDIATE")
             if not db.execute("SELECT 1 FROM guild_keys WHERE id=? AND revoked=0",(k["id"],)).fetchone(): abort(401)
-            cur=db.execute("INSERT INTO ginvite_rosters VALUES (?,?,?) ON CONFLICT(guild_id) DO UPDATE SET exported=excluded.exported,payload=excluded.payload WHERE excluded.exported>ginvite_rosters.exported",(k["guild_id"],stamp,json.dumps(clean,ensure_ascii=False)))
+            previous=db.execute("SELECT exported,payload FROM ginvite_rosters WHERE guild_id=?",(k["guild_id"],)).fetchone()
+            upgrade=False
+            if previous:
+                old={p["name"].casefold():p for p in json.loads(previous[1])}
+                if stamp==previous[0]:
+                    # Same saved file after upgrading the client: add missing metadata only.
+                    merged=list(old.values())
+                    for p in clean:
+                        prior=old.get(p["name"].casefold())
+                        if prior:
+                            for field in ("main","classToken"):
+                                if field in p and field not in prior:
+                                    prior[field]=p[field]
+                                    upgrade=True
+                    if upgrade: clean=merged
+                elif stamp>previous[0]:
+                    for p in clean:
+                        prior=old.get(p["name"].casefold(),{})
+                        for field in ("main","classToken"):
+                            if field in prior and (field not in p or field=="classToken" and not p[field]): p[field]=prior[field]
+            cur=db.execute("INSERT INTO ginvite_rosters VALUES (?,?,?) ON CONFLICT(guild_id) DO UPDATE SET exported=excluded.exported,payload=excluded.payload WHERE excluded.exported>ginvite_rosters.exported OR (excluded.exported=ginvite_rosters.exported AND ?)",(k["guild_id"],stamp,json.dumps(clean,ensure_ascii=False),int(upgrade)))
             db.execute("UPDATE guild_keys SET used=? WHERE id=?",(int(time.time()),k["id"]))
             updated_crafters=0
             for crafter in crafters:
@@ -599,6 +642,7 @@ def install(app, connect, valid):
         with connect() as db:
             db.execute("DELETE FROM personal_feeds WHERE digest=? AND user_id=?",(request.form.get("id",""),g.user["id"]))
         return redirect(url_for("portal.account"))
+    app.jinja_env.filters['role_labels']=role_labels
     install_assets(app,connect)
     app.register_blueprint(bp)
     def create_setup_token():
