@@ -176,6 +176,46 @@ class PortalTest(unittest.TestCase):
         value=clean_tooltip(dict(id=2840,name="Example",q=2,lines=[dict(t="<script>test</script>",r="right",c="not-css",k="unknown")]),2840)
         self.assertEqual(value["lines"][0]["c"],"")
         self.assertEqual(value["lines"][0]["k"],"")
+    def test_realm_migration_and_scope(self):
+        self.assertEqual(self.upload().status_code,200)
+        with connect() as db:
+            db.execute("INSERT INTO hidden_events VALUES ('g1','1')")
+            db.execute("INSERT INTO discord_config(guild_id,server_id) VALUES ('g1','123456789012345678')")
+        typed=dict(self.payload,region="EU",ruleset="PvE",faction="Alliance",exportedAt=self.payload["exportedAt"]+1)
+        result=self.upload(payload=typed)
+        self.assertEqual(result.status_code,200)
+        self.assertEqual(result.json["realm"],"Forever:EU:PvE:Alliance")
+        status=self.c.get("/api/v1/sync/status",headers={"Authorization":"Bearer upload-key"}).json
+        self.assertEqual((status["guildId"],status["region"],status["ruleset"],status["faction"]),("g1","EU","PvE","Alliance"))
+        with connect() as db:
+            self.assertEqual(db.execute("SELECT realm FROM snapshots WHERE guild='Guild A'").fetchall(),[("Forever:EU:PvE:Alliance",)])
+            self.assertEqual(db.execute("SELECT event_id FROM hidden_events WHERE guild_id='g1'").fetchone()[0],"1")
+            self.assertEqual(db.execute("SELECT server_id FROM discord_config WHERE guild_id='g1'").fetchone()[0],"123456789012345678")
+        self.assertEqual(self.upload(payload=dict(typed,ruleset="PvP")).status_code,403)
+        self.assertEqual(self.upload(payload=dict(typed,faction="Horde")).status_code,403)
+        self.assertEqual(self.upload(payload=dict(typed,region="US")).status_code,403)
+        self.assertEqual(self.upload().status_code,403)
+        self.assertEqual(self.upload(payload=dict(typed,ruleset="invented")).status_code,400)
+        self.assertIn("EU · PvE · Allianz",self.c.get("/guild/g1/overview").get_data(as_text=True))
+        chars=dict(schemaVersion=1,guild="Guild A",realm="Forever:EU:PvE:Alliance",exportedAt=int(time.time()),characters=[dict(name="Example",level=60)])
+        send=lambda d:self.c.post("/api/v1/sync/ginvite",json=d,headers={"Authorization":"Bearer upload-key"})
+        self.assertEqual(send(chars).status_code,200)
+        self.assertEqual(send(dict(chars,realm="Forever")).status_code,403)
+    def test_realm_migration_collision(self):
+        with connect() as db:
+            db.execute("INSERT INTO guilds(id,realm,name,owner,approved) VALUES ('g3','Forever:EU:PvE:Alliance','Guild A',1,1)")
+        self.assertEqual(self.upload(payload=dict(self.payload,region="EU",ruleset="PvE",faction="Alliance")).status_code,409)
+        with connect() as db:
+            self.assertEqual(db.execute("SELECT realm FROM guilds WHERE id='g1'").fetchone()[0],"Forever")
+    def test_mobile_markup(self):
+        self.upload()
+        page=self.c.get("/guild/g1/month?month=2099-12").get_data(as_text=True)
+        self.assertIn('class="month-agenda"',page)
+        self.assertIn('class="mobile-guild-nav"',page)
+        self.assertIn("Test raid",page)
+        self.login()
+        html=self.c.get("/dashboard").get_data(as_text=True)
+        for name in ("region","ruleset","faction"):self.assertIn('name="'+name+'"',html)
     def test_personal_feed(self):
         self.upload()
         self.login()
