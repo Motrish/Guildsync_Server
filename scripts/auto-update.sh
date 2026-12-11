@@ -12,7 +12,7 @@ die(){ log "$*"; exit 1; }
 [[ "$(git branch --show-current)" == main ]] || die "Expected main branch."
 [[ -z "$(git status --porcelain --untracked-files=no)" ]] || die "Tracked local changes; deployment skipped."
 case "$(git remote get-url origin)" in
-  https://github.com/Motrish/Guildsync_Server|https://github.com/Motrish/Guildsync_Server.git|git@github.com:Motrish/Guildsync_Server.git) ;;
+  https://github.com/Motrish/Guildsync_Server|https://github.com/Motrish/Guildsync_Server.git|git@github.com:Motrish/Guildsync_Server.git|https://github.com/Motrish/Guildwatch_Server|https://github.com/Motrish/Guildwatch_Server.git|git@github.com:Motrish/Guildwatch_Server.git) ;;
   *) die "Unexpected origin remote." ;;
 esac
 old=$(git rev-parse HEAD)
@@ -29,8 +29,8 @@ if ! python3 - "$candidate" <<'PY'
 import json, sys, urllib.request, urllib.parse
 sha=sys.argv[1]
 params=urllib.parse.urlencode(dict(branch="main",event="push",head_sha=sha,per_page=10))
-url="https://api.github.com/repos/Motrish/Guildsync_Server/actions/workflows/ci.yml/runs?"+params
-req=urllib.request.Request(url,headers={"User-Agent":"Guildsync-Host-Updater","Accept":"application/vnd.github+json"})
+url="https://api.github.com/repos/Motrish/Guildwatch_Server/actions/workflows/ci.yml/runs?"+params
+req=urllib.request.Request(url,headers={"User-Agent":"Guildwatch-Host-Updater","Accept":"application/vnd.github+json"})
 try:
     with urllib.request.urlopen(req,timeout=15) as response:
         runs=json.load(response)["workflow_runs"]

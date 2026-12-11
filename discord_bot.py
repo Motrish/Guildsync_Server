@@ -91,7 +91,7 @@ def raid_embed(e,c,role_map):
                 if len(buf)<len(names):buf.append(f"… +{len(names)-len(buf)} weitere")
                 embed.add_field(name=f"{label} ({len(names)})",value="\n".join(buf) or "–",inline=True)
         if e.get("participantsStale"):embed.set_footer(text="Teilnehmerdaten aus vorherigem Export · Nur Ansicht")
-        else:embed.set_footer(text="Guildsync · Nur Ansicht · Anmeldung in WoW")
+        else:embed.set_footer(text="Guildwatch · Nur Ansicht · Anmeldung in WoW")
     else:embed.set_footer(text="Teilnehmerliste nicht verfügbar · Nur Ansicht")
     return embed
 def lookup(c,query):

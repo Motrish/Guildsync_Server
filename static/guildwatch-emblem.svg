@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" role="img" aria-label="Guildwatch">
+<defs><linearGradient id="steel" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#dce5ef"/><stop offset=".5" stop-color="#8fa4b8"/><stop offset="1" stop-color="#44576c"/></linearGradient><linearGradient id="gold" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#f5d17c"/><stop offset="1" stop-color="#c48a25"/></linearGradient></defs>
+<path fill="url(#steel)" d="M64 5Q83 24 113 31L112 57Q109 96 64 123Q19 96 16 57L15 31Q45 24 64 5Z"/>
+<path fill="#0e233d" d="M64 15Q83 31 104 38L103 57Q100 91 64 112Q28 91 25 57L24 38Q45 31 64 15Z"/>
+<path fill="#18334f" d="M64 15Q83 31 104 38L103 57Q100 91 64 112Z"/>
+<path fill="url(#gold)" d="M52 32L64 25L76 32V48L64 41L52 48ZM52 87L64 92L76 87V101L64 94L52 101Z"/>
+<path fill="#e2e9f1" d="M23 70Q43 48 64 48Q85 48 105 70Q85 56 64 56Q43 56 23 70Z M32 72L40 68Q52 82 64 82Q76 82 88 68L96 72Q81 90 64 90Q47 90 32 72Z"/>
+<circle cx="64" cy="69" r="13" fill="url(#gold)"/>
+<path fill="#0e233d" d="M64 57L68 65L76 69L68 73L64 81L60 73L52 69L60 65Z"/>
+</svg>
