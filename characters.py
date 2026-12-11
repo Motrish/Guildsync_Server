@@ -24,3 +24,28 @@ def group_characters(characters):
 
 def role_labels(value):
     return [label for code,label in ROLES.items() if code in (value or "")]
+
+
+def raid_role_groups(event):
+    """Group each visible participant exactly once; never infer a role from class."""
+    groups={"T":[], "H":[], "D":[], "multi":[], "unknown":[]}
+    for p in event.get("participants",[]):
+        roles={code for code in (p.get("role") or "") if code in ROLES}
+        key=next(iter(roles)) if len(roles)==1 else "multi" if roles else "unknown"
+        groups[key].append(p)
+    order={"T":"Tanks","H":"Heiler","D":"DPS","multi":"Mehrere Rollen","unknown":"Rolle unbekannt"}
+    return [(key,order[key],sorted(groups[key],key=lambda p:p["name"].casefold())) for key in order if groups[key] or key in ("T","H","D")]
+
+def community_segments(message, characters):
+    """Render plain text as escaped template segments with known character colors."""
+    import re
+    known={p["name"].casefold():p["classToken"] for p in characters if p.get("name") and p.get("classToken") in CLASSES}
+    if not known or not message:return [(message,"")]
+    pattern=re.compile(r"(?<!\w)(?:"+"|".join(re.escape(n) for n in sorted(known,key=len,reverse=True))+r")(?!\w)",re.IGNORECASE)
+    result=[];end=0
+    for match in pattern.finditer(message):
+        if match.start()>end:result.append((message[end:match.start()],""))
+        result.append((match.group(),known.get(match.group().casefold(),"")))
+        end=match.end()
+    if end<len(message):result.append((message[end:],""))
+    return result
