@@ -78,8 +78,10 @@ def raid_embed(e,c,role_map):
             for p in ps:
                 label=STATUS.get(p.get("status"),"Unbekannt")
                 role=" / ".join(role_labels(role_map.get(p["name"].casefold(),"")))
-                name=plain(p["name"],100)
-                groups.setdefault(label,[]).append(name+(" · "+role if role else ""))
+                name=plain(p["name"],80)
+                cls=plain(p.get("className",""),35)
+                suffix=" · ".join(x for x in (cls,role) if x)
+                groups.setdefault(label,[]).append(name+(" · "+suffix if suffix else ""))
             for label,names in groups.items():
                 # Stay comfortably inside Discord's field and aggregate limits.
                 buf=[]; size=0
@@ -191,6 +193,7 @@ class GuildsyncBot(discord.Client):
         for e in selected:
             latest=current_config(gid)
             if not active(latest) or any(latest[k]!=c[k] for k in ("server_id","raid_channel","participant_names")):return
+            if one("SELECT 1 FROM hidden_events WHERE guild_id=? AND event_id=?",(gid,e["id"])):continue
             embed=raid_embed(e,c,role_map)
             fingerprint=stable_key(embed.to_dict())
             p=one("SELECT * FROM discord_raid_posts WHERE guild_id=? AND event_id=?",(gid,e["id"]))
@@ -236,6 +239,8 @@ class GuildsyncBot(discord.Client):
                     label=item["name"] if item else "Item #"+str(e["itemId"])
                     embed=discord.Embed(title="Neuer Loot",description=plain(e["character"],150)+" hat **"+plain(label,220)+"** erhalten.",color=0x9a67c7,url=BASE+"/guild/"+gid)
                     if item and item["icon"]:embed.set_thumbnail(url=BASE+"/assets/wow/"+item["icon"]+".jpg")
+                latest=current_config(gid)
+                if not active(latest) or latest["news_channel"]!=channel_id or latest["server_id"]!=c["server_id"] or not latest["event_news" if kind=="event" else "loot_news"]:return
                 await channel.send(embed=embed,allowed_mentions=MENTIONS)
                 write("INSERT OR IGNORE INTO discord_seen VALUES (?,?,?,?)",(gid,kind,channel_id,key))
     @tasks.loop(seconds=30)
@@ -243,10 +248,17 @@ class GuildsyncBot(discord.Client):
         for c in configs():
             try:
                 upcoming=events(c) if active(c) else []
+            except Exception:
+                log.exception("Could not read Discord calendar for guild %s",c["guild_id"])
+                continue
+            try:
                 await self.sync_board(c,upcoming)
+            except Exception:
+                log.exception("Discord raid view failed for guild %s",c["guild_id"])
+            try:
                 await self.sync_news(c,upcoming)
             except Exception:
-                log.exception("Discord sync failed for guild %s",c["guild_id"])
+                log.exception("Discord news failed for guild %s",c["guild_id"])
     @sync_loop.before_loop
     async def before_sync(self):
         await self.wait_until_ready()
