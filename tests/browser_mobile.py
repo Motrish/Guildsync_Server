@@ -14,6 +14,11 @@ assert fixture.upload(payload=dict(fixture.payload,region="EU",ruleset="PvE",fac
 with connect() as db:
     db.execute("INSERT INTO ginvite_visibility VALUES ('g1',1)")
     db.execute("INSERT INTO recipe_visibility VALUES ('g1',1)")
+    db.execute("INSERT INTO raid_role_visibility VALUES ('g1',1)")
+    for module in ("loot","community","onboarding","achievements"):
+        db.execute("INSERT INTO guild_view_visibility VALUES (?,?,1)",("g1",module))
+        entry=dict(title="Eintrag",character="VeryLongMainCharacterName Example",detail="VeryLongMainCharacterName Example hat etwas erreicht.",timestamp=stamp,itemId=2840 if module=="loot" else 0,classToken="PALADIN",value=1)
+        db.execute("INSERT INTO guild_view_data VALUES (?,?,?,?)",("g1",module,stamp,json.dumps([entry])))
     db.execute("INSERT INTO guild_view_visibility VALUES ('g1','wishlist',1)")
     db.execute("INSERT INTO ginvite_rosters VALUES (?,?,?)",("g1",stamp,json.dumps([dict(name="VeryLongMainCharacterName Example",level=60,role="TH",specialization="Protection / Holy",classToken="PALADIN"),dict(name="VeryLongTwinkCharacterName Example",main="VeryLongMainCharacterName Example",level=42,role="D",classToken="MAGE")])))
     db.execute("INSERT INTO ginvite_crafters VALUES (?,?,?,?)",("g1","crafter",stamp,json.dumps(dict(name="VeryLongMainCharacterName Example",updatedAt=stamp,professions=[dict(professionId=186,name="Mining",skill=300,maxSkill=300,recipes=[dict(spellId=2657,itemId=2840)])]))))
@@ -44,6 +49,26 @@ try:
             if mobile:
                 page.locator(".mobile-guild-nav summary").click()
                 assert page.locator(".mobile-guild-nav nav").is_visible()
+            visit("/guild/g1/roster")
+            twink=page.locator(".twink-row")
+            assert not twink.is_visible()
+            page.locator("[data-twink-toggle]").click()
+            assert twink.is_visible()
+            page.locator("[data-collapse-all]").click()
+            assert not twink.is_visible()
+            page.locator('[data-member-filter="name"]').fill("LongTwink")
+            assert twink.is_visible()
+            assert page.locator(".main-row.member-context").is_visible()
+            assert page.locator("[data-member-count]").inner_text()=="1 / 2 Charaktere"
+            page.locator('[data-member-filter="class"]').select_option("PRIEST")
+            assert page.locator("[data-member-empty]").is_visible()
+            page.locator("[data-member-reset]").click()
+            assert not twink.is_visible()
+            for module in ("loot","community","onboarding","achievements"):
+                visit("/guild/g1/modules/"+module)
+            visit("/guild/g1/modules/loot")
+            columns=page.locator(".loot-columns").evaluate("(e)=>getComputedStyle(e).gridTemplateColumns.split(' ').length")
+            assert columns==(1 if mobile else 2),(width,columns)
             visit("/guild/g1/recipes")
             recipe=page.locator(".craft-ref").first
             if mobile:
