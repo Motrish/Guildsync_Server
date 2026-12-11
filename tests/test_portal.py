@@ -9,7 +9,7 @@ class PortalTest(unittest.TestCase):
     def setUp(self):
         app.config.update(TESTING=True,SESSION_COOKIE_SECURE=False)
         with connect() as db:
-            for table in ("guild_view_data","guild_view_visibility","item_catalog","ginvite_crafters","recipe_visibility","recipe_catalog","ginvite_rosters","ginvite_visibility","personal_feeds","hidden_events","members","guild_keys","guilds","users","attempts","snapshots"):
+            for table in ("discord_raid_posts","discord_baseline","discord_seen","discord_config","raid_role_visibility","guild_view_data","guild_view_visibility","item_catalog","ginvite_crafters","recipe_visibility","recipe_catalog","ginvite_rosters","ginvite_visibility","personal_feeds","hidden_events","members","guild_keys","guilds","users","attempts","snapshots"):
                 db.execute("DELETE FROM "+table)
             db.execute("INSERT INTO users(id,username,password,admin) VALUES (1,'leader',?,1)",(generate_password_hash("test-password-123"),))
             db.execute("INSERT INTO guilds(id,realm,name,owner,approved,visibility,calendar,names,statuses) VALUES ('g1','Forever','Guild A',1,1,'public',1,1,1)")
@@ -119,6 +119,33 @@ class PortalTest(unittest.TestCase):
         self.login()
         self.assertEqual(self.c.get("/guild/g1/settings").status_code,200)
         self.assertEqual(self.c.get("/guild/g1/modules/achievements").status_code,200)
+    def test_discord_settings_and_main_links(self):
+        stamp=int(time.time())
+        payload=dict(schemaVersion=1,guild="Guild A",realm="Forever",exportedAt=stamp,characters=[dict(name="Main",level=60,role="T"),dict(name="Twink",role="HD")])
+        def send(p):
+            return self.c.post("/api/v1/sync/ginvite",json=p,headers={"Authorization":"Bearer upload-key"})
+        self.assertTrue(send(payload).json["accepted"])
+        payload["characters"][0].update(main="",classToken="WARRIOR")
+        payload["characters"][1].update(main="Main",classToken="PRIEST")
+        self.assertTrue(send(payload).json["accepted"])
+        self.assertFalse(send(payload).json["accepted"])
+        self.assertEqual(self.c.get("/guild/g1/roster").status_code,404)
+        self.login()
+        view=self.c.get("/guild/g1/roster").get_data(as_text=True)
+        self.assertIn("twink-row",view)
+        self.assertIn("classicon_priest",view)
+        self.assertIn("Heiler",view)
+        self.assertIn("Tank",view)
+        with self.c.session_transaction() as s:csrf=s["csrf"]
+        server="123456789012345678"
+        channel="223456789012345678"
+        self.assertEqual(self.c.post("/guild/g1/discord",data=dict(csrf=csrf,action="bind",server_id=server)).status_code,302)
+        self.assertEqual(self.c.post("/guild/g2/discord",data=dict(csrf=csrf,action="bind",server_id=server)).status_code,409)
+        self.assertEqual(self.c.post("/guild/g1/discord",data=dict(csrf=csrf,enabled="on",news_channel=channel,raid_channel=channel,recipe_channel=channel,event_news="on",participant_names="on")).status_code,302)
+        self.assertEqual(self.c.post("/guild/g1/discord",data=dict(enabled="on")).status_code,400)
+        with connect() as db:
+            d=db.execute("SELECT server_id,enabled,news_channel FROM discord_config WHERE guild_id='g1'").fetchone()
+            self.assertEqual(d,(server,1,channel))
     def test_personal_feed(self):
         self.upload()
         self.login()
