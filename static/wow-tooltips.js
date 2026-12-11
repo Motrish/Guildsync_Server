@@ -10,7 +10,7 @@
   let active=null, generation=0, pinned=false, lastPointer="mouse";
   const el=(tag,cls,text)=>{const n=document.createElement(tag);if(cls)n.className=cls;if(text!==undefined)n.textContent=text;return n;};
   function position(){
-    if(!active||tip.hidden)return;
+    if(!active||tip.hidden||tip.classList.contains("touch-open"))return;
     const rect=active.getBoundingClientRect(),w=tip.offsetWidth,h=tip.offsetHeight;
     let x=rect.right+9,y=rect.top;
     if(x+w>innerWidth-8)x=rect.left-w-9;
@@ -20,6 +20,7 @@
   }
   function header(target,name,color){
     tip.replaceChildren();
+    if(tip.classList.contains("touch-open")){const close=el("button","wow-tooltip-close","Schließen");close.type="button";close.addEventListener("click",hide);tip.append(close);}
     const row=el("div","wow-tooltip-head");
     const icon=target.querySelector("img.wow-icon");
     if(icon){const img=el("img");img.src=icon.src;img.alt="";row.append(img);}
@@ -72,6 +73,7 @@
   function show(target,keep=false){
     if(active&&active!==target)active.removeAttribute("aria-describedby");
     active=target;pinned=keep;const version=++generation;
+    tip.classList.toggle("touch-open",keep&&lastPointer==="touch");
     tip.hidden=false;target.setAttribute("aria-describedby",tip.id);
     if(target.dataset.wowCharacter){character(target);return;}
     if(target.dataset.wowSpell){spell(target);return;}
@@ -81,11 +83,11 @@
   }
   function hide(){if(active)active.removeAttribute("aria-describedby");active=null;pinned=false;generation++;tip.hidden=true;}
   const targetOf=e=>e.target instanceof Element?e.target.closest(selector):null;
-  document.addEventListener("pointerdown",e=>{lastPointer=e.pointerType||"mouse";if(!targetOf(e))hide();},true);
+  document.addEventListener("pointerdown",e=>{lastPointer=e.pointerType||"mouse";if(!targetOf(e)&&!tip.contains(e.target))hide();},true);
   document.addEventListener("pointerover",e=>{const t=targetOf(e);if(t&&e.pointerType!=="touch"&&!(e.relatedTarget instanceof Node&&t.contains(e.relatedTarget))){show(t);}});
   document.addEventListener("pointerout",e=>{const t=targetOf(e);if(t&&active===t&&!pinned&&!(e.relatedTarget instanceof Node&&t.contains(e.relatedTarget))&&document.activeElement!==t)hide();});
   document.addEventListener("focusin",e=>{const t=targetOf(e);if(t)show(t);});
-  document.addEventListener("focusout",e=>{if(active===targetOf(e)&&!pinned)hide();});
+  document.addEventListener("focusout",e=>{if(active===targetOf(e)&&!pinned&&!tip.contains(e.relatedTarget))hide();});
   document.addEventListener("click",e=>{const t=targetOf(e);if(!t)return;
     if(t.classList.contains("craft-ref")&&lastPointer!=="touch"){
       e.preventDefault();e.stopPropagation();const details=t.closest("details");if(details)details.open=!details.open;show(t);return;
