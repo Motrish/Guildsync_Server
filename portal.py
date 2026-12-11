@@ -15,6 +15,7 @@ from recipes import clean_crafters, refresh_catalog, search_recipes, PROFESSIONS
 from wow_assets import initialize as initialize_assets, install_assets, refresh_items, FALLBACK
 from guild_views import MODULES, clean_views
 from characters import CLASSES, group_characters, role_labels
+from discord_support import SCHEMA as DISCORD_SCHEMA, snowflake
 
 def install(app, connect, valid):
     bp = Blueprint("portal", __name__)
@@ -38,6 +39,7 @@ def install(app, connect, valid):
         CREATE TABLE IF NOT EXISTS attempts (bucket TEXT PRIMARY KEY, start INTEGER NOT NULL, count INTEGER NOT NULL);
         """)
         initialize_assets(db)
+        db.executescript(DISCORD_SCHEMA)
         db.execute("INSERT OR IGNORE INTO portal_config VALUES ('session_secret',?)",(secrets.token_hex(32),))
         for realm,name in db.execute("SELECT realm,guild FROM snapshots").fetchall():
             db.execute("INSERT OR IGNORE INTO guilds(id,realm,name) VALUES (?,?,?)",(secrets.token_urlsafe(15),realm,name))
@@ -252,6 +254,7 @@ def install(app, connect, valid):
         with connect() as db:
             db.execute("UPDATE guilds SET approved=1,owner=? WHERE id=?",(u["id"],gid))
             db.execute("UPDATE guild_keys SET revoked=1 WHERE guild_id=?",(gid,))
+            db.execute("UPDATE discord_config SET enabled=0 WHERE guild_id=?",(gid,))
         return redirect(url_for("portal.settings",gid=gid))
     def module_visible(obj,module):
         row=one("SELECT visible FROM guild_view_visibility WHERE guild_id=? AND module=?",(obj["id"],module))
@@ -310,6 +313,30 @@ def install(app, connect, valid):
                 entry=demand.setdefault(v["itemId"],dict(name=v["itemName"],icon=v["icon"],quality=v["quality"],people=set(),id=v["itemId"]))
                 entry["people"].add(v["character"])
         return render_template("portal.html",view="module",module=module,guild=obj,heading=MODULES[module][0],subtitle=MODULES[module][1],values=enriched[(page-1)*50:page*50],total=total,page=page,pages=pages,q=q,exported=row["exported"] if row else 0,demand=sorted(demand.values(),key=lambda d:(-len(d["people"]),d["name"].casefold())),manage=owner(obj))
+    @bp.post("/guild/<gid>/discord")
+    def discord_settings(gid):
+        obj=manage(gid)
+        if not obj["approved"]:abort(403)
+        if request.form.get("action")=="bind":
+            if not g.user["admin"]:abort(403)
+            server_id=request.form.get("server_id","").strip()
+            if not snowflake(server_id,False):abort(400,"Ungültige Discord-Server-ID.")
+            try:
+                with connect() as db:
+                    old=db.execute("SELECT server_id FROM discord_config WHERE guild_id=?",(gid,)).fetchone()
+                    if not old:
+                        db.execute("INSERT INTO discord_config(guild_id,server_id) VALUES (?,?)",(gid,server_id))
+                    elif old[0]!=server_id:
+                        db.execute("UPDATE discord_config SET server_id=?,enabled=0,news_channel='',raid_channel='',recipe_channel='',event_news=0,loot_news=0,participant_names=0 WHERE guild_id=?",(server_id,gid))
+            except sqlite3.IntegrityError:abort(409,"Discord-Server ist bereits einer anderen Gilde zugeordnet.")
+        else:
+            channels=[request.form.get(k,"").strip() for k in ("news_channel","raid_channel","recipe_channel")]
+            if not all(snowflake(k) for k in channels):abort(400,"Ungültige Discord-Kanal-ID.")
+            flags=[int(k in request.form) for k in ("enabled","event_news","loot_news","participant_names")]
+            with connect() as db:
+                if not db.execute("UPDATE discord_config SET news_channel=?,raid_channel=?,recipe_channel=?,enabled=?,event_news=?,loot_news=?,participant_names=? WHERE guild_id=?",(*channels,*flags,gid)).rowcount:abort(400,"Discord-Server zuerst durch Plattformadministrator zuordnen.")
+        flash("Discord-Einstellungen gespeichert.")
+        return redirect(url_for("portal.settings",gid=gid))
     @bp.post("/guild/<gid>/module-visibility")
     def module_settings(gid):
         manage(gid)
@@ -428,7 +455,7 @@ def install(app, connect, valid):
                 db.execute("UPDATE guilds SET visibility=?,timezone=?,description=?,names=?,counts=?,classes=?,statuses=?,levels=?,history=?,calendar=? WHERE id=?",(visibility,timezone,*flags,gid))
             flash("Einstellungen gespeichert.")
             return redirect(url_for("portal.settings",gid=gid))
-        return render_template("portal.html",view="settings",guild=obj,data=snapshot(obj,True),roster_visible=roster_visible(obj),recipes_visible=recipes_visible(obj),raid_roles_visible=raid_roles_visible(obj),module_flags=[(key,label[0],module_visible(obj,key)) for key,label in MODULES.items()],keys=rows("SELECT id,kind,label,created,used,revoked FROM guild_keys WHERE guild_id=? ORDER BY id DESC",(gid,)))
+        return render_template("portal.html",view="settings",guild=obj,data=snapshot(obj,True),roster_visible=roster_visible(obj),recipes_visible=recipes_visible(obj),raid_roles_visible=raid_roles_visible(obj),discord_config=one("SELECT * FROM discord_config WHERE guild_id=?",(gid,)),module_flags=[(key,label[0],module_visible(obj,key)) for key,label in MODULES.items()],keys=rows("SELECT id,kind,label,created,used,revoked FROM guild_keys WHERE guild_id=? ORDER BY id DESC",(gid,)))
     @bp.post("/guild/<gid>/keys")
     def create_key(gid):
         obj=manage(gid)
