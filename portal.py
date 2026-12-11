@@ -14,7 +14,7 @@ from werkzeug.security import generate_password_hash, check_password_hash
 from recipes import clean_crafters, refresh_catalog, search_recipes, PROFESSIONS
 from wow_assets import initialize as initialize_assets, install_assets, refresh_items, FALLBACK
 from guild_views import MODULES, clean_views
-from characters import CLASSES, group_characters, role_labels
+from characters import CLASSES, group_characters, role_labels, raid_role_groups, community_segments
 from discord_support import SCHEMA as DISCORD_SCHEMA, snowflake
 
 REGIONS=("EU","US","KR","TW","CN")
@@ -39,6 +39,7 @@ def realm_label(value):
 
 def install(app, connect, valid):
     app.jinja_env.filters['realm_label']=realm_label
+    app.jinja_env.filters['raid_role_groups']=raid_role_groups
     bp = Blueprint("portal", __name__)
     with connect() as db:
         db.executescript("""
@@ -305,6 +306,7 @@ def install(app, connect, valid):
         if owner(obj) or module_visible(obj,"community"):
             row=one("SELECT payload FROM guild_view_data WHERE guild_id=? AND module='community'",(gid,))
             community=json.loads(row["payload"])[:6] if row else []
+            for entry in community:entry["segments"]=community_segments(entry.get("detail",""),roster["characters"] if roster else [])
         return render_template("portal.html",view="overview",guild=obj,data=data,roster=roster,community=community,manage=owner(obj))
     @bp.get("/guild/<gid>/modules/<module>")
     def module_page(gid,module):
@@ -316,7 +318,10 @@ def install(app, connect, valid):
         items={r["id"]:dict(r) for r in rows("SELECT * FROM item_catalog")} if module in ("loot","wishlist") else {}
         q=request.args.get("q","").strip()[:150]
         enriched=[]
+        roster=ginvite_roster(obj) if module=="community" else None
+        community_chars=roster["characters"] if roster else []
         for v in values:
+            if module=="community":v["segments"]=community_segments(v.get("detail",""),community_chars)
             item=items.get(v["itemId"],{})
             v["itemName"]=item.get("name","Item #"+str(v["itemId"]) if v["itemId"] else "")
             v["icon"]=item.get("icon",FALLBACK)
