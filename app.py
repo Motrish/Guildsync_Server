@@ -76,6 +76,10 @@ CLASS_COLORS = {"WARRIOR":"#C79C6E","PALADIN":"#F58CBA","HUNTER":"#ABD473","ROGU
 STATUS = {0:"Eingeladen",1:"Verfügbar",2:"Abgelehnt",3:"Bestätigt",4:"Nicht dabei",5:"Ersatzbank",6:"Angemeldet",7:"Nicht angemeldet",8:"Unsicher"}
 STATUS_ORDER = [3,6,1,8,5,0,7,2,4,-1]
 
+@app.template_filter("invite_label")
+def invite_label(value):
+    return STATUS.get(value,"Unbekannt") if type(value) is int else "Unbekannt"
+
 @app.template_filter("roster_groups")
 def roster_groups(event):
     roster = event.get("participants", [])
