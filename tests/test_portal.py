@@ -121,7 +121,30 @@ class PortalTest(unittest.TestCase):
         self.assertIn("Test raid",self.c.get("/guild/g1/month?month=2099-12").get_data(as_text=True))
         self.login()
         self.assertEqual(self.c.get("/guild/g1/settings").status_code,200)
-        self.assertEqual(self.c.get("/guild/g1/modules/achievements").status_code,200)
+        self.assertEqual(self.c.get("/guild/g1/modules/groups").status_code,200)
+    def test_retired_views(self):
+        import json
+        stamp=int(time.time())
+        retired=("onboarding","achievements","members")
+        entry=dict(title="Legacy",character="Example",detail="",timestamp=stamp,itemId=0,classToken="",value=0)
+        data=dict(schemaVersion=1,guild="Guild A",realm="Forever",exportedAt=stamp,characters=[dict(name="Example",level=60)],guildViews={key:[entry] for key in retired+("community",)})
+        with connect() as db:
+            for key in retired:
+                db.execute("INSERT INTO guild_view_visibility VALUES (?,?,1)",("g1",key))
+                db.execute("INSERT INTO guild_view_data VALUES (?,?,?,?)",("g1",key,stamp-1,"[]"))
+        response=self.c.post("/api/v1/sync/ginvite",json=data,headers={"Authorization":"Bearer upload-key"})
+        self.assertEqual(response.status_code,200)
+        self.assertEqual(response.json["updatedViews"],1)
+        self.login()
+        html=self.c.get("/guild/g1/settings").get_data(as_text=True)
+        for key in retired:
+            self.assertEqual(self.c.get("/guild/g1/modules/"+key).status_code,404)
+            self.assertNotIn('name="'+key+'"',html)
+            self.assertNotIn('/modules/'+key,html)
+        self.assertEqual(self.c.get("/guild/g1/roster").status_code,200)
+        with connect() as db:
+            for key in retired:
+                self.assertEqual(db.execute("SELECT payload FROM guild_view_data WHERE guild_id=? AND module=?",("g1",key)).fetchone()[0],"[]")
     def test_discord_settings_and_main_links(self):
         stamp=int(time.time())
         payload=dict(schemaVersion=1,guild="Guild A",realm="Forever",exportedAt=stamp,characters=[dict(name="Main",level=60,role="T"),dict(name="Twink",role="HD")])
