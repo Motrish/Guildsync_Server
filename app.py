@@ -21,6 +21,16 @@ def valid(data):
     ts = data.get("exportedAt")
     if type(ts) is not int or ts < 0 or ts > time.time() + 86400:
         return False
+    if "guildMembers" in data:
+        members=data["guildMembers"]
+        if not isinstance(members,list) or len(members)>5000:return False
+        member_names=set()
+        from characters import CLASSES
+        for p in members:
+            if not isinstance(p,dict) or not isinstance(p.get("name"),str) or not 0<len(p["name"])<=200 or any(ord(ch)<32 for ch in p["name"]) or p["name"].casefold() in member_names:return False
+            if type(p.get("level")) is not int or not 1<=p["level"]<=100:return False
+            if not isinstance(p.get("classToken"),str) or p["classToken"] not in CLASSES:return False
+            member_names.add(p["name"].casefold())
     events = data.get("events")
     if not isinstance(events, list) or len(events) > 5000:
         return False
