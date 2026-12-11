@@ -1,0 +1,128 @@
+#!/usr/bin/env bash
+# Run from the production checkout on the Docker host. Never expose Docker to the web container.
+set -Eeuo pipefail
+umask 077
+cd -- "$(dirname -- "$(realpath "$0")")/.."
+state=/var/lib/guildsync-auto-update
+mkdir -p "$state/backups"
+exec 9>"$state/lock"
+flock -n 9 || exit 0
+log(){ printf '%s %s\n' "$(date -Is)" "$*"; }
+die(){ log "$*"; exit 1; }
+[[ "$(git branch --show-current)" == main ]] || die "Expected main branch."
+[[ -z "$(git status --porcelain --untracked-files=no)" ]] || die "Tracked local changes; deployment skipped."
+case "$(git remote get-url origin)" in
+  https://github.com/Motrish/Guildsync_Server|https://github.com/Motrish/Guildsync_Server.git|git@github.com:Motrish/Guildsync_Server.git) ;;
+  *) die "Unexpected origin remote." ;;
+esac
+old=$(git rev-parse HEAD)
+git fetch --no-tags origin refs/heads/main:refs/remotes/origin/main
+candidate=$(git rev-parse refs/remotes/origin/main)
+[[ "$old" != "$candidate" ]] || exit 0
+git merge-base --is-ancestor "$old" "$candidate" || die "Non-fast-forward update; manual review required."
+if [[ -f "$state/failed" && "$(cat "$state/failed")" == "$candidate" ]]; then
+  log "Previously failed commit $candidate; waiting for a new commit or manual reset."
+  exit 0
+fi
+# GitHub is public; no token, no incoming webhook. Fail closed on missing CI, rate limiting, or errors.
+if ! python3 - "$candidate" <<'PY'
+import json, sys, urllib.request, urllib.parse
+sha=sys.argv[1]
+params=urllib.parse.urlencode(dict(branch="main",event="push",head_sha=sha,per_page=10))
+url="https://api.github.com/repos/Motrish/Guildsync_Server/actions/workflows/ci.yml/runs?"+params
+req=urllib.request.Request(url,headers={"User-Agent":"Guildsync-Host-Updater","Accept":"application/vnd.github+json"})
+try:
+    with urllib.request.urlopen(req,timeout=15) as response:
+        runs=json.load(response)["workflow_runs"]
+    # The latest matching push run must be completed and successful.
+    runs=[r for r in runs if r["head_sha"]==sha and r["head_branch"]=="main" and r["event"]=="push"]
+    latest=max(runs,key=lambda r:r["id"]) if runs else {}
+    sys.exit(0 if latest.get("status")=="completed" and latest.get("conclusion")=="success" else 1)
+except Exception as exc:
+    print("CI check unavailable:",exc,file=sys.stderr)
+    sys.exit(1)
+PY
+then
+  log "Commit $candidate has no confirmed successful CI; skipping."
+  exit 0
+fi
+compose=(docker compose --profile discord)
+services=(guildsync)
+[[ -n "$("${compose[@]}" ps --status running -q guildsync)" ]] || die "Web service not running; initial deployment must be manual."
+if [[ -n "$("${compose[@]}" ps --status running -q discord-bot)" ]]; then services+=(discord-bot); fi
+
+# Save exact previous container images before a build can overwrite their tags.
+declare -a old_images=() old_tags=()
+for service in "${services[@]}"; do
+  cid=$("${compose[@]}" ps --status running -q "$service")
+  [[ -n "$cid" ]] || die "Missing container: $service"
+  iid=$(docker inspect --format '{{.Image}}' "$cid")
+  tag=$(docker inspect --format '{{.Config.Image}}' "$cid")
+  docker image tag "$iid" "guildsync-rollback-$service:previous"
+  old_images+=("$iid"); old_tags+=("$tag")
+done
+
+# SQLite online backup is consistent even when web/bot are writing.
+backup=$(mktemp "$state/backups/.calendar-XXXXXXXX")
+if ! "${compose[@]}" exec -T guildsync python -c '
+import sqlite3,tempfile,os,sys,shutil
+path=os.environ.get("GUILDSYNC_DB","/data/calendar.db")
+with tempfile.TemporaryDirectory() as d:
+    name=os.path.join(d,"calendar.db")
+    src=sqlite3.connect(path)
+    dst=sqlite3.connect(name)
+    src.backup(dst)
+    result=dst.execute("PRAGMA quick_check").fetchone()[0]
+    dst.close()
+    src.close()
+    if result!="ok": raise RuntimeError(result)
+    with open(name,"rb") as f: shutil.copyfileobj(f,sys.stdout.buffer)
+' > "$backup"; then
+  rm -f "$backup"
+  die "Database backup failed; update cancelled."
+fi
+[[ -s "$backup" ]] || { rm -f "$backup"; die "Empty database backup."; }
+backup_final="$state/backups/calendar-$(date -u +%Y%m%dT%H%M%SZ)-${old:0:12}.db"
+mv -- "$backup" "$backup_final"
+log "Database backup: $backup_final"
+
+healthy(){
+  local attempt service cid
+  for attempt in $(seq 1 30); do
+    if "${compose[@]}" exec -T guildsync python -c 'import json,urllib.request; assert json.load(urllib.request.urlopen("http://127.0.0.1:8080/health",timeout=3))["status"]=="ok"' >/dev/null 2>&1; then
+      local ok=1
+      for service in "${services[@]}"; do
+        cid=$("${compose[@]}" ps --status running -q "$service")
+        if [[ -z "$cid" ]]; then ok=0; break; fi
+      done
+      if [[ "$ok" == 1 ]]; then return 0; fi
+    fi
+    sleep 3
+  done
+  return 1
+}
+rollback(){
+  log "Deployment failed; restoring previous checkout and container images."
+  printf '%s\n' "$candidate" > "$state/failed"
+  # Do not silently restore the database: that would discard writes made during deployment.
+  # A destructive future migration needs manual recovery from the backup.
+  if ! git reset --keep "$old"; then log "Checkout rollback failed; manual intervention required."; return 1; fi
+  local i
+  for i in "${!old_images[@]}"; do
+    docker image tag "${old_images[i]}" "${old_tags[i]}" || return 1
+  done
+  "${compose[@]}" up -d --no-build --force-recreate "${services[@]}" || return 1
+  healthy || { log "Rollback health check failed. Backup: $backup_final"; return 1; }
+  log "Previous version restored; database backup retained."
+}
+log "Deploying $candidate after successful CI."
+if ! git -c merge.autoStash=false merge --ff-only "$candidate"; then die "Fast-forward failed."; fi
+if "${compose[@]}" build "${services[@]}" && "${compose[@]}" up -d --no-build --force-recreate "${services[@]}" && healthy; then
+  rm -f "$state/failed"
+  # Retain recent consistent backups; never touch .env or Docker volumes.
+  find "$state/backups" -maxdepth 1 -type f -name 'calendar-*.db' -mtime +14 -delete
+  log "Deployment successful: $candidate"
+else
+  rollback || true
+  exit 1
+fi
