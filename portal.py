@@ -366,12 +366,20 @@ def install(app, connect, valid):
         char=request.args.get("character","").strip()[:200]
         items={r["id"]:dict(r) for r in rows("SELECT * FROM item_catalog")}
         found,profs=search_recipes(crafters,catalog,q,prof,char,items)
+        # Character details are only available when the viewer may see the roster.
+        roster=ginvite_roster(obj)
+        metadata={p["name"].casefold():p for p in roster["characters"]} if roster else {}
+        def enrich(person):
+            known=metadata.get(person["name"].casefold(),{})
+            for field in ("classToken","level","role","specialization","main"):
+                if field in known:person[field]=known[field]
+            return person
         overview={}
         for crafter in crafters:
             for p in crafter["professions"]:
                 pid=p["professionId"]
                 entry=overview.setdefault(pid,dict(id=pid,name=PROFESSIONS.get(pid,("",p["name"]))[1],people=[],recipes=set()))
-                entry["people"].append(dict(name=crafter["name"],skill=p["skill"],maxSkill=p["maxSkill"],count=len(p["recipes"])))
+                entry["people"].append(enrich(dict(name=crafter["name"],skill=p["skill"],maxSkill=p["maxSkill"],count=len(p["recipes"]))))
                 entry["recipes"].update((r["spellId"],r["itemId"]) for r in p["recipes"])
         for entry in overview.values():
             entry["people"].sort(key=lambda p:(-p["skill"],p["name"].casefold()))
@@ -384,6 +392,8 @@ def install(app, connect, valid):
         page=max(1,request.args.get("page",1,type=int))
         pages=max(1,(len(found)+49)//50)
         page=min(page,pages)
+        for recipe in found[(page-1)*50:page*50]:
+            for person in recipe["crafters"]:enrich(person)
         total=len(found)
         resolved=sum(r["resolved"] for r in found)
         return render_template("portal.html",view="recipes",guild=obj,recipes=found[(page-1)*50:page*50],professions=profs,q=q,profession=prof,character=char,page=page,pages=pages,total=total,resolved=resolved,crafter_count=len(crafters),show_recipes=True,manage=owner(obj),catalog_ready=bool(catalog),profession_overview=profession_overview,selected_recipe=selected_recipe,show_roster=bool(owner(obj) or roster_visible(obj)))
