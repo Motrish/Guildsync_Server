@@ -216,6 +216,33 @@ class PortalTest(unittest.TestCase):
         self.login()
         html=self.c.get("/dashboard").get_data(as_text=True)
         for name in ("region","ruleset","faction"):self.assertIn('name="'+name+'"',html)
+    def test_compact_views_and_role_privacy(self):
+        import json
+        stamp=int(time.time())
+        chars=[dict(name="Testmage",level=60,role="D",classToken="MAGE"),dict(name="Tankname",level=60,role="T",classToken="WARRIOR"),dict(name="Healername",level=60,role="H",classToken="PRIEST"),dict(name="Multi",level=60,role="TH"),dict(name="Unknown",level=60,role="")]
+        data=dict(self.payload,events=[dict(self.payload["events"][0],participants=[dict(name=p["name"],status=6,level=60) for p in chars])])
+        self.assertEqual(self.upload(payload=data).status_code,200)
+        with connect() as db:
+            db.execute("INSERT INTO ginvite_rosters VALUES (?,?,?)",("g1",stamp,json.dumps(chars)))
+            db.execute("INSERT INTO guild_view_visibility VALUES ('g1','community',1)")
+            db.execute("INSERT INTO guild_view_data VALUES (?,?,?,?)",("g1","community",stamp,json.dumps([dict(title="news",character="",detail="Testmage hat etwas erreicht. <script>bad</script>",timestamp=stamp,itemId=0,classToken="",value=0)])))
+        page=self.c.get("/guild/g1").get_data(as_text=True)
+        self.assertNotIn('class="raid-role-grid"',page)
+        community=self.c.get("/guild/g1/modules/community").get_data(as_text=True)
+        self.assertNotIn('color:#69CCF0">Testmage',community)
+        with connect() as db:
+            db.execute("INSERT INTO raid_role_visibility VALUES ('g1',1)")
+            db.execute("INSERT INTO ginvite_visibility VALUES ('g1',1)")
+        page=self.c.get("/guild/g1").get_data(as_text=True)
+        for key in ("T","H","D","multi","unknown"):self.assertIn('data-role="'+key+'"',page)
+        self.assertEqual(page.count('data-wow-character="Multi"'),1)
+        self.assertIn("Angemeldet",page)
+        community=self.c.get("/guild/g1/modules/community").get_data(as_text=True)
+        self.assertIn('color:#69CCF0">Testmage',community)
+        self.assertIn("&lt;script&gt;bad&lt;/script&gt;",community)
+        self.assertNotIn("<script>bad</script>",community)
+        with connect() as db:db.execute("UPDATE guilds SET statuses=0 WHERE id='g1'")
+        self.assertNotIn('class="raid-status',self.c.get("/guild/g1").get_data(as_text=True))
     def test_personal_feed(self):
         self.upload()
         self.login()
