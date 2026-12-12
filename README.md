@@ -123,3 +123,5 @@ Transfer only the public key independently to the root-owned server state direct
 The server checks current main, so approve the latest successful main commit, not a stale commit. The original server updater cannot verify signatures; disable it before bootstrapping the security version. Review and manually install the initial hardened desktop binary; an older updater cannot enforce signatures either.
 
 GitHub's dependency-review API is not enabled/available for this repository (HTTP 403 on the first run). The strict pip-audit check of the resolved production dependency graph remains a mandatory CI gate instead. The security update upgrades Flask and Pillow following the initial vulnerability scan.
+
+Web and Discord bot containers use separate bridge networks with outbound connectivity; only the web service publishes a port. Logs are rotated. CI starts a hardened container and checks health, non-root UID and read-only root filesystem. SQLite connections close deterministically on leaving a transaction context.

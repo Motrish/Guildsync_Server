@@ -8,8 +8,12 @@ if os.environ.get("GUILDWATCH_TRUSTED_HOSTS"):
     app.config["TRUSTED_HOSTS"]=os.environ["GUILDWATCH_TRUSTED_HOSTS"].split(",")
 DB = Path(os.environ.get("GUILDSYNC_DB", "/data/calendar.db"))
 DB.parent.mkdir(parents=True, exist_ok=True)
+class ClosingConnection(sqlite3.Connection):
+    def __exit__(self,exc_type,exc_value,traceback):
+        try:return super().__exit__(exc_type,exc_value,traceback)
+        finally:self.close()
 def connect():
-    db = sqlite3.connect(DB, timeout=15)
+    db = sqlite3.connect(DB, timeout=15,factory=ClosingConnection)
     db.execute("PRAGMA foreign_keys=ON")
     return db
 with connect() as db:
