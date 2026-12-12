@@ -41,11 +41,12 @@ STAT_LABELS=dict(health="Lebenspunkte",power="Ressource",strength="Stärke",agil
 def stat_value(v):
     if number(v) is not None:return str(round(v,2))
     if isinstance(v,dict):
-        return " · ".join(k+": "+str(round(v[k],2)) for k in ("effective","base","rating","rating_bonus","value","total","bonus") if number(v.get(k)) is not None)
+        return " · ".join(k+": "+str(round(v[k],2)) for k in ("effective","base","rating","rating_bonus","value","total","bonus","percent","percentage") if number(v.get(k)) is not None)
     return ""
 def names(values):
     result=[]
     for v in arr(values):
+        if type(v) is int and v>0:result.append("#"+str(v));continue
         d=obj(v); name=label(d.get("name")) or next((label(d.get(k)) for k in ("achievement","quest","mount","pet","toy","species","recipe","spell") if label(d.get(k))),"")
         if not name and type(d.get("id")) is int:name="#"+str(d["id"])
         if name:result.append(name)
@@ -57,7 +58,7 @@ def clean(section,data,slug,region):
         assets={v.get("key"):media_url(v.get("value"),region) for v in arr(data.get("assets"),10) if isinstance(v,dict) and isinstance(v.get("key"),str)}
         return {"render":assets.get("main-raw") or assets.get("main-sd-raw") or "","avatar":assets.get("avatar") or assets.get("avatar-sd") or ""}
     if section=="statistics":
-        return {"rows":[{"name":STAT_LABELS.get(k,k.replace("_"," ").capitalize()),"value":stat_value(v)} for k,v in data.items() if not k.startswith("_") and k!="character" and stat_value(v)]}
+        return {"rows":[{"name":STAT_LABELS.get(k,k.replace("_"," ").capitalize()),"value":stat_value(v)} for k,v in data.items() if not k.startswith("_") and k!="character" and stat_value(v)]+([{"name":"Ressourcentyp","value":label(data.get("power_type"))}] if label(data.get("power_type")) else [])}
     if section=="reputations":
         result=[]
         for v in arr(data.get("reputations"),300):
@@ -253,3 +254,18 @@ def guild_recipes(connect,realm,characters,q="",profession="",character=""):
                     entry=result.setdefault(k,dict(name=recipe,profession=prof["name"],crafters=[]))
                     if p["name"] not in entry["crafters"] and len(entry["crafters"])<100:entry["crafters"].append(p["name"])
     return sorted(result.values(),key=lambda r:(r["profession"],r["name"].casefold()))
+
+LEFT=("HEAD","NECK","SHOULDER","BACK","CHEST","SHIRT","TABARD","WRIST")
+RIGHT=("HANDS","WAIST","LEGS","FEET","FINGER_1","FINGER_2","TRINKET_1","TRINKET_2")
+WEAPON=("MAIN_HAND","OFF_HAND","RANGED")
+def equipment_layout(items):
+    left=[];right=[];weapons=[];unknown=[]
+    for i in items:
+        slot=i.get("slotType","")
+        if slot in LEFT:left.append(i)
+        elif slot in RIGHT:right.append(i)
+        elif slot in WEAPON:weapons.append(i)
+        else:unknown.append(i)
+    for group,order in ((left,LEFT),(right,RIGHT),(weapons,WEAPON)):group.sort(key=lambda i:order.index(i["slotType"]))
+    for i in unknown:(left if len(left)<=len(right) else right).append(i)
+    return dict(left=left,right=right,weapons=weapons)

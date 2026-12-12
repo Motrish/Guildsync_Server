@@ -736,6 +736,11 @@ def install(app, connect, valid):
             p["classToken"]=member["classToken"]
             if not p.get("level") or calendar_row["exported"]>=(row["exported"] if row else 0):
                 p["level"]=member["level"]
+        if official:
+            # A successfully verified official roster is authoritative for display. Keep source records intact.
+            official_names={p["name"].casefold() for p in official}
+            characters=[p for p in characters if p["name"].casefold() in official_names]
+            by_name={p["name"].casefold():p for p in characters}
         for member in official:
             key=member["name"].casefold()
             p=by_name.get(key)
@@ -756,7 +761,11 @@ def install(app, connect, valid):
         for p in json.loads(native[0]).get("guildMembers",[]) if native else []:
             if p["name"].casefold() not in names:people.append(p)
         from battlenet import cached_roster
-        for member in cached_roster(db,obj["id"]):
+        official=cached_roster(db,obj["id"])
+        if official:
+            official_names={p["name"].casefold() for p in official}
+            people=[p for p in people if p["name"].casefold() in official_names]
+        for member in official:
             if member["name"].casefold() not in names:people.append(member)
         return group_characters(people)
     def find_group(db,obj,key):
@@ -799,7 +808,7 @@ def install(app, connect, valid):
         claimed=one("SELECT user_id FROM character_claims WHERE guild_id=? AND character_key=?",(gid,key))
         # Optional Blizzard API is consulted only for an authorized visible profile.
         from armory import equipment
-        from armory_v2 import SECTIONS, section_data, history, attach_layouts, record_stats, stat_history
+        from armory_v2 import SECTIONS, section_data, history, attach_layouts, record_stats, stat_history, equipment_layout
         visibility=one("SELECT public_sections FROM armory_visibility WHERE guild_id=?",(gid,))
         permitted=set(SECTIONS) if privileged else set(json.loads(visibility["public_sections"])) if visibility else set()
         if not (privileged or recipes_visible(obj)):permitted.discard("professions")
@@ -815,7 +824,7 @@ def install(app, connect, valid):
         if tab=="statistics" and (privileged or own):record_stats(connect,obj["realm"],person["name"],detail)
         gear_history=history(connect,obj["realm"],person["name"],gear) if tab in ("gear","history") and (privileged or own) else []
         stats_history=stat_history(connect,obj["realm"],person["name"]) if tab=="history" else []
-        return render_template("portal.html",view="character",armory_tab=tab,armory_tabs=tabs,armory_detail=detail,armory_media=media,gear_history=gear_history,stats_history=stats_history,guild=obj,person=person,group=group,profs=profs,character_recipes=recipe_list[:100],recipe_total=len(recipe_list),wish=wish[:100],character_loot=sorted(loot_rows,key=lambda v:-v["timestamp"])[:30],gear=gear,can_claim=can_claim,claimed=bool(claimed),own_claim=bool(claimed and g.user and claimed["user_id"]==g.user["id"]),manage=privileged)
+        return render_template("portal.html",view="character",armory_tab=tab,armory_tabs=tabs,armory_detail=detail,armory_media=media,gear_history=gear_history,stats_history=stats_history,gear_layout=equipment_layout(gear["items"]),guild=obj,person=person,group=group,profs=profs,character_recipes=recipe_list[:100],recipe_total=len(recipe_list),wish=wish[:100],character_loot=sorted(loot_rows,key=lambda v:-v["timestamp"])[:30],gear=gear,can_claim=can_claim,claimed=bool(claimed),own_claim=bool(claimed and g.user and claimed["user_id"]==g.user["id"]),manage=privileged)
     @bp.post("/guild/<gid>/claim")
     def claim(gid):
         require_login()
@@ -958,8 +967,11 @@ def install(app, connect, valid):
         with connect() as db:
             user=write_user(db)
             uid=user["id"]
-            proof=db.execute("DELETE FROM bnet_state WHERE binding=? AND user_id=? RETURNING state,region,expires",(digest(session["sid"]),uid)).fetchone()
-        if not proof or proof[2]<=time.time() or not hmac.compare_digest(proof[0],digest(state)):abort(403)
+            binding=digest(session["sid"])
+            expected=digest(state)
+            proof=db.execute("SELECT state,region,expires FROM bnet_state WHERE binding=? AND user_id=?",(binding,uid)).fetchone()
+            if not proof or proof[2]<=time.time() or not hmac.compare_digest(proof[0],expected):abort(403)
+            db.execute("UPDATE bnet_state SET state=? WHERE binding=?",("used:"+expected,binding))
         region=proof[1]
         try:people=account_characters(exchange(code,origin),region)
         except (OSError,ValueError,TypeError,KeyError):
@@ -967,7 +979,7 @@ def install(app, connect, valid):
             return redirect(url_for("portal.my_characters"))
         with connect() as db:
             user=write_user(db)
-            if user["id"]!=uid:abort(403)
+            if user["id"]!=uid or not db.execute("DELETE FROM bnet_state WHERE binding=? AND user_id=? AND state=? AND expires>? RETURNING binding",(binding,uid,"used:"+expected,int(time.time()))).fetchone():abort(403)
             for p in people:
                 existing=db.execute("SELECT user_id FROM bnet_characters WHERE region=? AND character_id=?",(region,p["id"])).fetchone()
                 if existing and existing[0]!=uid:abort(409,"Ein Charakter ist bereits mit einem anderen Guildwatch-Konto verknüpft.")
@@ -983,6 +995,7 @@ def install(app, connect, valid):
                     key=member["name"].casefold()
                     old=db.execute("SELECT user_id FROM character_claims WHERE guild_id=? AND character_key=?",(gid,key)).fetchone()
                     if old:continue
+                    if db.execute("SELECT count(*) FROM character_claims WHERE user_id=?",(uid,)).fetchone()[0]>=200:break
                     db.execute("INSERT INTO character_claims VALUES (?,?,?,?)",(gid,key,uid,member["name"]))
                     db.execute("INSERT INTO bnet_claims VALUES (?,?,?,?,?)",(gid,key,uid,region,member["id"]))
             audit(db,uid,"bnet.verify")

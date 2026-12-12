@@ -37,10 +37,13 @@
   function item(target,data){
     const d=target.dataset;
     header(target,data?.name||d.wowName||"Item #"+d.wowItem,quality[data?.quality??Number(d.wowQuality)]||quality[1]);
-    if(data?.lines?.length){for(const row of data.lines)line(row.t,row.r,row.c,row.k);}
+    let armoryLines=[];
+    try{if(d.armoryLines)armoryLines=JSON.parse(d.armoryLines);}catch{}
+    if(Array.isArray(armoryLines)&&armoryLines.length){for(const text of armoryLines.slice(0,60))if(typeof text==="string")line(text.slice(0,500));}
+    else if(data?.lines?.length){for(const row of data.lines)line(row.t,row.r,row.c,row.k);}
     else {if(d.wowProfession)line(d.wowProfession);line("Item-ID: "+d.wowItem);tip.append(el("div","wow-tooltip-note",data?"Detailwerte momentan nicht verfügbar.":"Itemdaten werden geladen …"));}
     for(const n of data?.notes||[])tip.append(el("div","wow-tooltip-note",n));
-    tip.append(el("div","wow-tooltip-footer","Data by Umbral Market · WoW Forever"));position();
+    tip.append(el("div","wow-tooltip-footer",armoryLines.length?"Blizzard Armory · Ausgerüstetes Item":"Data by Umbral Market · WoW Forever"));position();
   }
   function character(target){
     const d=target.dataset;
@@ -79,7 +82,7 @@
     if(target.dataset.wowSpell){spell(target);return;}
     const id=target.dataset.wowItem;
     item(target,cache.get(id));
-    if(/^[1-9]\d{0,9}$/.test(id))load(id).then(data=>{if(active===target&&generation===version)item(target,data);});
+    if(!target.dataset.armoryLines&&/^[1-9]\d{0,9}$/.test(id))load(id).then(data=>{if(active===target&&generation===version)item(target,data);});
   }
   function hide(){if(active)active.removeAttribute("aria-describedby");active=null;pinned=false;generation++;tip.hidden=true;}
   const targetOf=e=>e.target instanceof Element?e.target.closest(selector):null;

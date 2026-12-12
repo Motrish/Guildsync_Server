@@ -43,7 +43,8 @@ def clean_account(data):
         if not isinstance(obj(account).get("characters"),list):raise ValueError("Unexpected character list")
         for character in arr(account["characters"],1000):
             c=clean_character(character)
-            if c:result[c["id"]]=c
+            if not c:raise ValueError("Invalid character identity in account response")
+            result[c["id"]]=c
     if len(result)>200:raise ValueError("Too many characters")
     return list(result.values())
 def account_characters(token,region):
@@ -82,6 +83,11 @@ def refresh_roster(connect,guild,testing=False):
         if not row or not row[1] or now-row[2]<21600 or now-row[3]<900:return
         slug=guild_slug(row[0])
         if not slug:return
+        budget="armory-budget:"+str(now//60)
+        count=db.execute("SELECT value FROM portal_config WHERE name=?",(budget,)).fetchone()
+        if count and int(count[0])>10:return
+        db.execute("DELETE FROM portal_config WHERE name LIKE 'armory-budget:%' AND name<>?",(budget,))
+        db.execute("INSERT INTO portal_config VALUES (?, '2') ON CONFLICT(name) DO UPDATE SET value=CAST(value AS INTEGER)+2",(budget,))
         db.execute("UPDATE bnet_rosters SET attempted=? WHERE guild_id=?",(now,gid))
     try:
         region=guild["realm"].split(":")[1].lower()

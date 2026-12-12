@@ -517,3 +517,12 @@ class CharacterProfileTests(PortalTest):
         self.login()
         response=self.c.get("/account/battlenet/callback?state=bad&code=bad")
         self.assertIn(response.status_code,(400,403))
+
+    def test_equipment_tooltip_set_and_layout(self):
+        from armory import clean_equipment
+        from armory_v2 import equipment_layout
+        d=dict(character=dict(name="Test",surname="Mage"),equipped_items=[dict(item=dict(id=42),name="Test item",slot=dict(type="HEAD",name="Kopf"),enchantments=[dict(display_string="+15 Intelligenz")])],equipped_item_sets=[dict(items=[dict(item=dict(id=42))],effects=[dict(display_string="Test set bonus",is_active=True)])])
+        items=clean_equipment(d,"test-mage")
+        self.assertIn("+15 Intelligenz",items[0]["tooltip"])
+        self.assertIn("Aktiv: Test set bonus",items[0]["tooltip"])
+        self.assertEqual(equipment_layout(items)["left"],items)

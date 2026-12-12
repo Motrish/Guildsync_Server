@@ -23,6 +23,11 @@ with connect() as db:
     db.execute("INSERT INTO ginvite_rosters VALUES (?,?,?)",("g1",stamp,json.dumps([dict(name="VeryLongMainCharacterName Example",level=60,role="TH",specialization="Protection / Holy",classToken="PALADIN"),dict(name="VeryLongTwinkCharacterName Example",main="VeryLongMainCharacterName Example",level=42,role="D",classToken="MAGE")])))
     db.execute("INSERT INTO ginvite_crafters VALUES (?,?,?,?)",("g1","crafter",stamp,json.dumps(dict(name="VeryLongMainCharacterName Example",updatedAt=stamp,professions=[dict(professionId=186,name="Mining",skill=300,maxSkill=300,recipes=[dict(spellId=2657,itemId=2840)])]))))
     db.execute("INSERT INTO recipe_catalog VALUES (2657,2840,'Kupfer verhütten','Smelt Copper','mining')")
+    db.execute("INSERT INTO armory_visibility VALUES (?,?)",("g1",json.dumps(["statistics","specializations"])))
+    slug="verylongmaincharactername-example"
+    db.execute("INSERT INTO armory_cache VALUES (?,?,?,?)",("eu",slug,stamp,json.dumps([dict(id=2840,name="Sehr langer Ausrüstungsgegenstand mit Testwerten",slot="Kopf",slotType="HEAD",quality=3,level=60,tooltip=["+19 Intelligenz","Setbonus: Test"])])))
+    db.execute("INSERT INTO armory_sections VALUES (?,?,?,?,?)",("eu",slug,"statistics",stamp,json.dumps(dict(rows=[dict(name="Intelligenz",value="314")]))))
+    db.execute("INSERT INTO armory_sections VALUES (?,?,?,?,?)",("eu",slug,"specializations",stamp,json.dumps(dict(groups=[dict(name="Skillung 1",active=True,trees=[dict(name="Heilig",points=31,talents=[dict(name="Testtalent",rank=5,id=42)])])]))))
     db.execute("INSERT INTO item_catalog VALUES (2840,'Kupferbarren','Copper Bar','inv_ingot_02',1)")
     db.execute("INSERT INTO item_tooltips VALUES (?,?,?)",(2840,stamp,json.dumps(dict(id=2840,name="Kupferbarren",quality=1,lines=[dict(t="Handwerksmaterial",r="",c="",k="")],notes=[]))))
 server=make_server("127.0.0.1",0,app,threaded=True)
@@ -51,6 +56,11 @@ try:
                 assert page.locator(".mobile-guild-nav nav").is_visible()
             visit("/guild/g1/character/VeryLongMainCharacterName%20Example")
             assert page.get_by_role("heading",name="Ausrüstung").is_visible()
+            assert page.locator(".armory-item").count()==1
+            visit("/guild/g1/character/VeryLongMainCharacterName%20Example?tab=statistics")
+            assert page.get_by_text("314",exact=True).is_visible()
+            visit("/guild/g1/character/VeryLongMainCharacterName%20Example?tab=specializations")
+            assert page.get_by_text("Testtalent",exact=True).is_visible()
             visit("/guild/g1/roster")
             twink=page.locator(".twink-row")
             assert not twink.is_visible()
