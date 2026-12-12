@@ -378,18 +378,24 @@ class CharacterProfileTests(PortalTest):
         self.login()
         self.assertEqual(post(self.c,f"/guild/g1/claims/{rid}",action="approve").status_code,302)
         self.assertIn("Twink",member.get("/my-characters").get_data(as_text=True))
-        events=[dict(self.payload["events"][0],id="accepted",title="Accepted raid"),dict(self.payload["events"][0],id="invited",title="Invited raid",participants=[dict(name="Twink",status=0,level=50)]),dict(self.payload["events"][0],id="foreign",title="Foreign raid",participants=[dict(name="Other",status=6,level=60)])]
+        events=[dict(self.payload["events"][0],id="accepted",title="Accepted raid"),dict(self.payload["events"][0],id="invited",title="Invited raid",participants=[dict(name="Twink",status=0,level=50)]),dict(self.payload["events"][0],id="foreign",title="Foreign raid",participants=[dict(name="Other",status=6,level=60)]),dict(self.payload["events"][0],id="available",title="Available raid",participants=[dict(name="Twink",status=1,level=50)])]
         self.assertEqual(self.upload(payload=dict(self.payload,events=events)).status_code,200)
+        self.assertIn("Available raid",member.get("/my-characters?mode=accepted").get_data(as_text=True))
+        self.assertNotIn("Invited raid",member.get("/my-characters?mode=accepted").get_data(as_text=True))
         for mode in ("all","accepted"):
             page=post(member,"/my-characters/calendar",mode=mode).get_data(as_text=True)
             token=re.search(r"/my-calendar/(gwa_[A-Za-z0-9_-]+)\.ics",page).group(1)
             path="/my-calendar/"+token+".ics"
             feed=self.c.get(path).get_data(as_text=True)
             self.assertIn("Accepted raid",feed)
+            self.assertIn("Available raid",feed)
             self.assertEqual("Invited raid" in feed,mode=="all")
             self.assertNotIn("Foreign raid",feed)
-        with connect() as db:db.execute("UPDATE guild_keys SET revoked=1 WHERE id=?",(kid,))
+        with connect() as db:db.execute("INSERT INTO hidden_events VALUES ('g1','accepted')")
         self.assertNotIn("Accepted raid",self.c.get(path).get_data(as_text=True))
+        self.assertIn("Available raid",self.c.get(path).get_data(as_text=True))
+        with connect() as db:db.execute("UPDATE guild_keys SET revoked=1 WHERE id=?",(kid,))
+        self.assertNotIn("Available raid",self.c.get(path).get_data(as_text=True))
     def test_designed_duplicate_username(self):
         self.c.get("/register")
         with self.c.session_transaction() as s:csrf=s["csrf"]

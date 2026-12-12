@@ -634,7 +634,7 @@ def install(app, connect, valid):
             for key in keys:
                 existing=db.execute("SELECT user_id FROM character_claims WHERE guild_id=? AND character_key=?",(gid,key)).fetchone()
                 if existing and existing[0]!=user["id"]:abort(409,"Mindestens ein Charakter ist bereits einem anderen Account zugeordnet.")
-            if db.execute("SELECT count(*) FROM claim_requests WHERE user_id=?",(user["id"],)).fetchone()[0]>=20:abort(429)
+            if db.execute("SELECT count(*) FROM claim_requests WHERE user_id=?",(user["id"],)).fetchone()[0]>=20 and not db.execute("SELECT 1 FROM claim_requests WHERE guild_id=? AND user_id=? AND main_key=?",(gid,user["id"],keys[0])).fetchone():abort(429)
             db.execute("INSERT INTO claim_requests(guild_id,user_id,main_key,names,created) VALUES (?,?,?,?,?) ON CONFLICT(guild_id,user_id,main_key) DO UPDATE SET names=excluded.names,created=excluded.created",(gid,user["id"],keys[0],json.dumps(keys),int(time.time())))
             audit(db,user["id"],"claim.request",gid)
         flash("Antrag auf Main- und Twink-Zuordnung erstellt.")
@@ -660,6 +660,9 @@ def install(app, connect, valid):
                 if not group:abort(409,"Charaktergruppe nicht mehr verfügbar.")
                 people=[group["main"]]+group["twinks"]
                 if {p["name"].casefold() for p in people}!=set(json.loads(row["names"])) or group["main"]["name"].casefold()!=row["main_key"]:abort(409,"Charaktergruppe geändert; neuen Antrag anfordern.")
+                existing_count=db.execute("SELECT count(*) FROM character_claims WHERE user_id=?",(row["user_id"],)).fetchone()[0]
+                new_count=sum(1 for p in people if not db.execute("SELECT 1 FROM character_claims WHERE guild_id=? AND character_key=?",(gid,p["name"].casefold())).fetchone())
+                if existing_count+new_count>200:abort(429,"Maximale Charakteranzahl erreicht.")
                 for p in people:
                     key=p["name"].casefold()
                     old=db.execute("SELECT user_id FROM character_claims WHERE guild_id=? AND character_key=?",(gid,key)).fetchone()
@@ -679,11 +682,45 @@ def install(app, connect, valid):
             else:db.execute("DELETE FROM character_claims WHERE guild_id=? AND character_key=? AND user_id=?",(gid,name,user["id"]))
             audit(db,user["id"],"claim.release",gid)
         return redirect(url_for("portal.my_characters"))
+    def personal_events(uid,mode,limit=5000):
+        """Read claims, membership and calendar visibility in the same SQLite snapshot."""
+        result=[]
+        with connect() as db:
+            db.execute("BEGIN")
+            db.row_factory=sqlite3.Row
+            groups={}
+            for row in db.execute("""SELECT c.guild_id,c.character_key,g.realm,g.name,g.timezone FROM character_claims c
+              JOIN guilds g ON g.id=c.guild_id
+              WHERE c.user_id=? AND g.approved=1 AND g.calendar=1 AND g.names=1 AND g.statuses=1
+              AND (g.owner=? OR EXISTS(SELECT 1 FROM members m JOIN guild_keys k ON k.id=m.key_id
+                 WHERE m.guild_id=g.id AND m.user_id=? AND k.guild_id=g.id AND k.kind='viewer' AND k.revoked=0))
+              ORDER BY g.id,c.character_key""",(uid,uid,uid)):
+                if row["guild_id"] not in groups:groups[row["guild_id"]]=(row,set())
+                groups[row["guild_id"]][1].add(row["character_key"])
+            for gid,(obj,keys) in groups.items():
+                snap=db.execute("SELECT payload FROM snapshots WHERE realm=? COLLATE NOCASE AND guild=? COLLATE NOCASE",(obj["realm"],obj["name"])).fetchone()
+                if not snap:continue
+                data=json.loads(snap[0])
+                hidden={r[0] for r in db.execute("SELECT event_id FROM hidden_events WHERE guild_id=?",(gid,))}
+                tz=ZoneInfo(obj["timezone"])
+                now=dt.datetime.now(tz).date()
+                stamp=dt.datetime.fromtimestamp(data["exportedAt"],dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+                for e in data["events"]:
+                    local=dt.datetime.fromisoformat(e["startTime"])
+                    if e["id"] in hidden or local.date()<now or not e.get("participantsComplete"):continue
+                    matched=[p for p in e.get("participants",[]) if p["name"].casefold() in keys and (mode=="all" or p.get("status") in (1,3,6))]
+                    if not matched:continue
+                    start=local.replace(tzinfo=tz).astimezone(dt.timezone.utc)
+                    result.append(dict(guild_id=gid,guild=obj["name"],id=e["id"],title=e["title"],start=start.strftime("%Y%m%dT%H%M%SZ"),display_start=local.strftime("%d.%m.%Y %H:%M")+" · "+obj["timezone"],stamp=stamp,people=matched))
+        result.sort(key=lambda e:(e["start"],e["guild_id"],e["id"]))
+        return result[:limit]
     @bp.get("/my-characters")
     def my_characters():
         require_login()
         uid=g.user["id"]
-        return render_template("portal.html",view="my-characters",claims=owned_characters(uid),pending=rows("SELECT c.*,g.name AS guild_name FROM claim_requests c JOIN guilds g ON c.guild_id=g.id WHERE c.user_id=?",(uid,)),account_feeds=rows("SELECT digest,mode,created FROM account_calendars WHERE user_id=?",(uid,)))
+        mode=request.args.get("mode","all")
+        if mode not in ("all","accepted"):mode="all"
+        return render_template("portal.html",view="my-characters",my_events=personal_events(uid,mode,50),calendar_mode=mode,claims=owned_characters(uid),pending=rows("SELECT c.*,g.name AS guild_name FROM claim_requests c JOIN guilds g ON c.guild_id=g.id WHERE c.user_id=?",(uid,)),account_feeds=rows("SELECT digest,mode,created FROM account_calendars WHERE user_id=?",(uid,)))
     @bp.post("/my-characters/calendar")
     def account_calendar_create():
         mode=request.form.get("mode")
@@ -708,22 +745,10 @@ def install(app, connect, valid):
         rate("account-calendar-ip:"+str(request.remote_addr),120,60)
         row=one("SELECT * FROM account_calendars WHERE digest=?",(digest(token),))
         if not row:abort(404)
-        by_guild={}
-        for p in owned_characters(row["user_id"]):by_guild.setdefault(p["guild_id"],set()).add(p["character_key"])
         lines=["BEGIN:VCALENDAR","VERSION:2.0","PRODID:-//Guildwatch//Personal Calendar//DE","CALSCALE:GREGORIAN","X-WR-CALNAME:Guildwatch"]
-        for gid,keys in by_guild.items():
-            obj=guild(gid)
-            if not obj["calendar"] or not obj["approved"] or not obj["names"] or not obj["statuses"]:continue
-            data=snapshot(obj,True)
-            now=dt.datetime.now(ZoneInfo(obj["timezone"])).date()
-            stamp=dt.datetime.fromtimestamp(data["exportedAt"],dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-            for e in data["events"]:
-                if e.get("hidden") or dt.datetime.fromisoformat(e["startTime"]).date()<now:continue
-                matched=[p for p in e.get("participants",[]) if p["name"].casefold() in keys and (row["mode"]=="all" or p.get("status") in (3,6))]
-                if not matched:continue
-                start=dt.datetime.fromisoformat(e["startTime"]).replace(tzinfo=ZoneInfo(obj["timezone"])).astimezone(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-                uid=hashlib.sha256((gid+":"+e["id"]).encode()).hexdigest()+"@guildwatch"
-                lines+=["BEGIN:VEVENT","UID:"+uid,"DTSTAMP:"+stamp,"DTSTART:"+start,"SUMMARY:"+escape_ics(e["title"]),"DESCRIPTION:"+escape_ics(obj["name"]+" · "+", ".join(p["name"] for p in matched)),"END:VEVENT"]
+        for e in personal_events(row["user_id"],row["mode"]):
+            uid=hashlib.sha256((e["guild_id"]+":"+e["id"]).encode()).hexdigest()+"@guildwatch"
+            lines+=["BEGIN:VEVENT","UID:"+uid,"DTSTAMP:"+e["stamp"],"DTSTART:"+e["start"],"SUMMARY:"+escape_ics(e["title"]),"DESCRIPTION:"+escape_ics(e["guild"]+" · "+", ".join(p["name"] for p in e["people"])),"END:VEVENT"]
         lines.append("END:VCALENDAR")
         return Response("\r\n".join(fold(line) for line in lines)+"\r\n",mimetype="text/calendar")
     @bp.get("/guild/<gid>/roster")
