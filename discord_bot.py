@@ -134,6 +134,7 @@ class GuildsyncBot(discord.Client):
         self.tree=app_commands.CommandTree(self)
         self.cooldowns={}
         self.class_icons={}
+        self.board_verified={}
         self.lookup_lock=asyncio.Lock()
         @self.tree.command(name="rezept",description="Handwerker für ein WoW-Rezept suchen")
         @app_commands.describe(suche="Rezeptname, Gegenstand oder ID")
@@ -159,6 +160,8 @@ class GuildsyncBot(discord.Client):
     @class_icon_loop.before_loop
     async def before_class_icons(self):
         await self.wait_until_ready()
+    async def on_ready(self):
+        log.info("Guildwatch Discord bot connected as %s (ID %s)",self.user,self.user.id)
     def recipe_config(self,guild_id,channel_id):
         if not guild_id or not channel_id:return None
         return next((c for c in configs() if active(c) and c["server_id"]==str(guild_id) and c["recipe_channel"]==str(channel_id)),None)
@@ -212,6 +215,7 @@ class GuildsyncBot(discord.Client):
             if not channel or p["channel_id"]!=str(channel.id) or p["server_id"]!=c["server_id"] or p["event_id"] not in ids:
                 await self.remove_post(p)
         if not channel:return
+        verify=time.monotonic()-self.board_verified.get(gid,-600)>=600
         role_map=roles(c) if c["participant_names"] else {}
         class_map=class_map_for(one,c) if c["participant_names"] else {}
         for e in selected:
@@ -221,16 +225,20 @@ class GuildsyncBot(discord.Client):
             embed=raid_embed(e,c,role_map,class_map,self.class_icons)
             fingerprint=stable_key(embed.to_dict())
             p=one("SELECT * FROM discord_raid_posts WHERE guild_id=? AND event_id=?",(gid,e["id"]))
-            if p and p["channel_id"]==str(channel.id) and p["server_id"]==c["server_id"] and p["fingerprint"]==fingerprint:continue
+            unchanged=bool(p and p["channel_id"]==str(channel.id) and p["server_id"]==c["server_id"] and p["fingerprint"]==fingerprint)
+            if unchanged and not verify:continue
             if p and (p["channel_id"]!=str(channel.id) or p["server_id"]!=c["server_id"]):continue
             msg=None
             if p:
                 try:
                     existing=await channel.fetch_message(int(p["message_id"]))
-                    if existing.author.id==self.user.id:msg=await existing.edit(embed=embed,allowed_mentions=MENTIONS)
+                    if existing.author.id==self.user.id:
+                        if unchanged:continue
+                        msg=await existing.edit(embed=embed,allowed_mentions=MENTIONS)
                 except discord.NotFound:pass
             if msg is None:msg=await channel.send(embed=embed,allowed_mentions=MENTIONS)
             write("INSERT INTO discord_raid_posts VALUES (?,?,?,?,?,?) ON CONFLICT(guild_id,event_id) DO UPDATE SET server_id=excluded.server_id,channel_id=excluded.channel_id,message_id=excluded.message_id,fingerprint=excluded.fingerprint",(gid,e["id"],c["server_id"],str(channel.id),str(msg.id),fingerprint))
+        if verify:self.board_verified[gid]=time.monotonic()
     async def sync_news(self,c,upcoming):
         if not active(c):return
         channel=await self.channel(c,"news_channel")
@@ -263,18 +271,22 @@ class GuildsyncBot(discord.Client):
                         await asyncio.to_thread(refresh_items,connect)
                         item=one("SELECT name,quality,icon FROM item_catalog WHERE id=?",(e["itemId"],))
                     embed,attachment=await asyncio.to_thread(loot_embed,connect,e,item,class_map,self.class_icons,BASE)
-                latest=current_config(gid)
-                if not active(latest) or latest["news_channel"]!=channel_id or latest["server_id"]!=c["server_id"] or not latest["event_news" if kind=="event" else "loot_news"]:return
-                if attachment and channel.permissions_for(channel.guild.me).attach_files:
-                    try:
-                        await channel.send(embed=embed,file=attachment,allowed_mentions=MENTIONS)
-                    except discord.Forbidden:
-                        embed.set_image(url=None)
+                try:
+                    latest=current_config(gid)
+                    if not active(latest) or latest["news_channel"]!=channel_id or latest["server_id"]!=c["server_id"] or not latest["event_news" if kind=="event" else "loot_news"]:return
+                    me=channel.guild.me
+                    if attachment and me is not None and channel.permissions_for(me).attach_files:
+                        try:
+                            await channel.send(embed=embed,file=attachment,allowed_mentions=MENTIONS)
+                        except discord.Forbidden:
+                            embed.set_image(url=None)
+                            await channel.send(embed=embed,allowed_mentions=MENTIONS)
+                    else:
+                        if attachment:embed.set_image(url=None)
                         await channel.send(embed=embed,allowed_mentions=MENTIONS)
-                else:
-                    if attachment:embed.set_image(url=None)
-                    await channel.send(embed=embed,allowed_mentions=MENTIONS)
-                write("INSERT OR IGNORE INTO discord_seen VALUES (?,?,?,?)",(gid,kind,channel_id,key))
+                    write("INSERT OR IGNORE INTO discord_seen VALUES (?,?,?,?)",(gid,kind,channel_id,key))
+                finally:
+                    if attachment:attachment.close()
     @tasks.loop(seconds=30)
     async def sync_loop(self):
         for c in configs():

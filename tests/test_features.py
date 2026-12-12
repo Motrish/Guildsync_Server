@@ -47,3 +47,33 @@ class FeatureTests(unittest.TestCase):
         self.assertIn(icon,answer([dict(name="Test",profession="Tailoring",crafters=[dict(name="Aira")])],{"aira":"MAGE"},{"MAGE":icon}))
         data=dict(name="Krol Blade",quality=4,lines=[dict(t="+10 Stärke",r="",c="g")])
         self.assertTrue(render_tooltip(data).read().startswith(b"\x89PNG"))
+
+
+    def test_database_health_failure(self):
+        import sqlite3
+        from unittest.mock import patch
+        from app import app
+        self.assertEqual(app.test_client().get("/health").status_code,200)
+        with patch("app.connect",side_effect=sqlite3.OperationalError("database unavailable")):
+            response=app.test_client().get("/health")
+            self.assertEqual(response.status_code,503)
+            self.assertEqual(response.json,{"status":"unavailable"})
+
+class DiscordBoardTests(unittest.IsolatedAsyncioTestCase):
+    async def test_missing_unchanged_raid_post_recreated(self):
+        import discord
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock,patch
+        from discord_bot import GuildsyncBot,raid_embed
+        from discord_support import stable_key
+        c=dict(guild_id="g1",approved=1,enabled=1,server_id="123",raid_channel="456",participant_names=0,timezone="Europe/Berlin")
+        event=dict(id="e1",title="Test",startTime="2099-12-11T20:00:00",participantsComplete=False)
+        old=dict(guild_id="g1",event_id="e1",server_id="123",channel_id="456",message_id="1",fingerprint=stable_key(raid_embed(event,c,{}).to_dict()))
+        channel=SimpleNamespace(id=456,fetch_message=AsyncMock(side_effect=discord.NotFound(SimpleNamespace(status=404,reason="Not Found"),"Deleted")),send=AsyncMock(return_value=SimpleNamespace(id=2)))
+        bot=SimpleNamespace(channel=AsyncMock(return_value=channel),board_verified={},class_icons={},user=SimpleNamespace(id=99))
+        def one(sql,args=()):
+            return old if "discord_raid_posts" in sql else None
+        with patch("discord_bot.rows",return_value=[old]),patch("discord_bot.one",side_effect=one),patch("discord_bot.current_config",return_value=c),patch("discord_bot.write") as write:
+            await GuildsyncBot.sync_board(bot,c,[event])
+            channel.send.assert_awaited_once()
+            self.assertEqual(write.call_args.args[1][4],"2")
