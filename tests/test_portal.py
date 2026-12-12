@@ -324,12 +324,24 @@ class SecurityRegressionTests(PortalTest):
         self.assertEqual(self.upload().status_code,429)
     def test_owner_rechecked_inside_write(self):
         from unittest.mock import patch
-        self.login()
-        with self.c.session_transaction() as s:csrf=s["csrf"]
-        # Demote the administrator before an attempted management action.
+        import secrets
         with connect() as db:
             db.execute("INSERT INTO users(id,username,password) VALUES (2,'newowner','unused')")
             db.execute("UPDATE users SET admin=0 WHERE id=1")
-            db.execute("UPDATE guilds SET owner=2 WHERE id='g1'")
-        self.assertEqual(self.c.post("/guild/g1/keys",data=dict(csrf=csrf,kind="upload")).status_code,404)
+        self.login()
+        self.c.get("/dashboard")
+        with self.c.session_transaction() as s:csrf=s["csrf"]
+        original=secrets.token_urlsafe
+        transferred=False
+        def transfer(*args,**kwargs):
+            nonlocal transferred
+            if not transferred:
+                transferred=True
+                with connect() as db:db.execute("UPDATE guilds SET owner=2 WHERE id='g1'")
+            return original(*args,**kwargs)
+        # Reassign between the initial manage() check and the write transaction.
+        with patch("portal.secrets.token_urlsafe",side_effect=transfer):
+            response=self.c.post("/guild/g1/keys",data=dict(csrf=csrf,kind="upload"))
+        self.assertTrue(transferred)
+        self.assertEqual(response.status_code,404)
         with connect() as db:self.assertEqual(db.execute("SELECT count(*) FROM guild_keys").fetchone()[0],2)
