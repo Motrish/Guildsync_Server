@@ -21,13 +21,17 @@ with connect() as db:
         db.execute("INSERT INTO guild_view_data VALUES (?,?,?,?)",("g1",module,stamp,json.dumps([entry])))
     db.execute("INSERT INTO guild_view_visibility VALUES ('g1','wishlist',1)")
     db.execute("INSERT INTO ginvite_rosters VALUES (?,?,?)",("g1",stamp,json.dumps([dict(name="VeryLongMainCharacterName Example",level=60,role="TH",specialization="Protection / Holy",classToken="PALADIN"),dict(name="VeryLongTwinkCharacterName Example",main="VeryLongMainCharacterName Example",level=42,role="D",classToken="MAGE")])))
-    db.execute("INSERT INTO ginvite_crafters VALUES (?,?,?,?)",("g1","crafter",stamp,json.dumps(dict(name="VeryLongMainCharacterName Example",updatedAt=stamp,professions=[dict(professionId=186,name="Mining",skill=300,maxSkill=300,recipes=[dict(spellId=2657,itemId=2840)])]))))
+    db.execute("INSERT INTO ginvite_crafters VALUES (?,?,?,?)",("g1","verylongmaincharactername example",stamp,json.dumps(dict(name="VeryLongMainCharacterName Example",updatedAt=stamp,professions=[dict(professionId=186,name="Mining",skill=300,maxSkill=300,recipes=[dict(spellId=2657,itemId=2840)])]))))
     db.execute("INSERT INTO recipe_catalog VALUES (2657,2840,'Kupfer verhütten','Smelt Copper','mining')")
-    db.execute("INSERT INTO armory_visibility VALUES (?,?)",("g1",json.dumps(["gear","statistics","specializations"])))
+    db.execute("INSERT INTO armory_visibility VALUES (?,?)",("g1",json.dumps(["gear","statistics","specializations","professions","quests","reputations","pvp-summary"])))
     slug="verylongmaincharactername-example"
     db.execute("INSERT INTO armory_cache VALUES (?,?,?,?)",("eu",slug,stamp,json.dumps([dict(id=2840,name="Sehr langer Ausrüstungsgegenstand mit Testwerten",slot="Kopf",slotType="HEAD",quality=3,level=60,tooltip=["+19 Intelligenz","Setbonus: Test"])])))
     db.execute("INSERT INTO armory_sections VALUES (?,?,?,?,?)",("eu",slug,"statistics",stamp,json.dumps(dict(rows=[dict(name="Intelligenz",value="314")]))))
     db.execute("INSERT INTO armory_sections VALUES (?,?,?,?,?)",("eu",slug,"specializations",stamp,json.dumps(dict(groups=[dict(name="Skillung 1",active=True,trees=[dict(name="Heilig",points=31,talents=[dict(name="Testtalent",rank=5,id=42)])])]))))
+    db.execute("INSERT INTO armory_sections VALUES (?,?,?,?,?)",("eu",slug,"quests",stamp,json.dumps(dict(active_count=1,active_records=[dict(id=42,name="Eine sehr lange aktive Quest im Testgebiet",zone="Testgebiet",level=60,status="")]))))
+    db.execute("INSERT INTO armory_sections VALUES (?,?,?,?,?)",("eu",slug,"quests/completed",stamp,json.dumps(dict(total=1,records=[dict(id=43,name="Erledigte Quest",zone="Testgebiet",level=60,status="")]))))
+    db.execute("INSERT INTO armory_sections VALUES (?,?,?,?,?)",("eu",slug,"reputations",stamp,json.dumps(dict(reputations=[dict(id=21,name="Beutebucht",standing="Wohlwollend",value=50,maximum=100,percent=50)]))))
+    db.execute("INSERT INTO armory_sections VALUES (?,?,?,?,?)",("eu",slug,"pvp-summary",stamp,json.dumps(dict(rank=5,rank_name="Test Rang",rows=[dict(name="Ehrenhafte Siege",value="10")],maps=[]))))
     db.execute("INSERT INTO item_catalog VALUES (2840,'Kupferbarren','Copper Bar','inv_ingot_02',1)")
     db.execute("INSERT INTO item_tooltips VALUES (?,?,?)",(2840,stamp,json.dumps(dict(id=2840,name="Kupferbarren",quality=1,lines=[dict(t="Handwerksmaterial",r="",c="",k="")],notes=[]))))
 server=make_server("127.0.0.1",0,app,threaded=True)
@@ -62,6 +66,16 @@ try:
             visit("/guild/g1/character/VeryLongMainCharacterName%20Example?tab=specializations")
             assert page.locator(".talent-node").filter(has_text="Testtalent").is_visible()
             assert page.locator(".talent-node strong").inner_text()=="5"
+            for tab in ("professions","quests","reputations","pvp-summary"):
+                visit("/guild/g1/character/VeryLongMainCharacterName%20Example?tab="+tab)
+            visit("/guild/g1/character/VeryLongMainCharacterName%20Example?tab=quests")
+            assert page.locator(".quest-active .quest-entry").count()==1
+            assert page.locator(".quest-completed .quest-entry").count()==1
+            visit("/guild/g1/roster")
+            assert page.locator(".main-row a.character-link").count()==1
+            if mobile:page.locator(".main-row a.character-link").tap()
+            else:page.locator(".main-row a.character-link").click()
+            page.wait_for_url("**/character/VeryLongMainCharacterName%20Example")
             visit("/guild/g1/roster")
             twink=page.locator(".twink-row")
             assert not twink.is_visible()

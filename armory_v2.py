@@ -59,7 +59,7 @@ def clean(section,data,slug,region):
         render=assets.get("main-raw") or assets.get("main-sd-raw") or assets.get("main") or assets.get("inset") or ""
         avatar=assets.get("avatar") or assets.get("avatar-sd") or ""
         if not render and not avatar:raise ValueError("No usable character media URL")
-        return {"render":render,"avatar":avatar}
+        return {"render":render,"avatar":avatar,"fallbacks":list(dict.fromkeys(v for v in (assets.get("main-sd-raw"),assets.get("main"),assets.get("inset"),avatar) if v and v!=render))}
     if section=="statistics":
         return {"rows":[{"key":k,"name":STAT_LABELS.get(k,k.replace("_"," ").capitalize()),"value":stat_value(v)} for k,v in data.items() if not k.startswith("_") and k!="character" and stat_value(v)]+([{"key":"power_type","name":"Ressourcentyp","value":label(data.get("power_type"))}] if label(data.get("power_type")) else [])}
     if section=="reputations":
@@ -111,6 +111,7 @@ def clean(section,data,slug,region):
         return {"total":len(values),"names":names(values)}
     if section=="pvp-summary":
         rank=obj(data.get("pvp_rank"));rank_id=rank.get("rank") if type(rank.get("rank")) is int else rank.get("id")
+        if type(data.get("pvp_rank")) is int:rank_id=data["pvp_rank"]
         rows=[]
         for k,title in (("honorable_kills","Ehrenhafte Siege"),("honor","Ehre"),("honor_level","Ehrenstufe"),("pvp_rank","PvP-Rang")):
             value=data.get(k);display=stat_value(value) or label(value)
@@ -132,7 +133,7 @@ def section_data(connect,realm,name,section,testing=False):
         row=db.execute("SELECT fetched,payload FROM armory_sections WHERE region=? AND slug=? AND section=?",args).fetchone()
     if row and now-row[0]<21600:
         cached=json.loads(row[1])
-        current=(section!="character-media" or cached.get("render") or cached.get("avatar")) and (section!="quests" or "active_records" in cached) and (section!="quests/completed" or "records" in cached) and (section!="pvp-summary" or "rank" in cached) and (section!="specializations" or all("spell_id" in t for g in cached.get("groups",[]) for tree in g.get("trees",[]) for t in tree.get("talents",[])))
+        current=(section!="character-media" or ((cached.get("render") or cached.get("avatar")) and "fallbacks" in cached)) and (section!="quests" or "active_records" in cached) and (section!="quests/completed" or "records" in cached) and (section!="pvp-summary" or "rank" in cached) and (section!="specializations" or all("spell_id" in t for g in cached.get("groups",[]) for tree in g.get("trees",[]) for t in tree.get("talents",[])))
         if current or testing:return dict(stamp=row[0],data=cached)
     if testing or not os.getenv("BLIZZARD_CLIENT_ID") or not os.getenv("BLIZZARD_CLIENT_SECRET"):return None
     with connect() as db:

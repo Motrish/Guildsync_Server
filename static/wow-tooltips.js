@@ -60,7 +60,7 @@
     const d=target.dataset;
     const render=data=>{
       if(active!==target||generation!==version)return;
-      header(target,d.wowName||data?.name||"Quest","#ffd100");
+      header(target,data?.name||d.wowName||"Quest","#ffd100");
       let fallback=[];try{fallback=JSON.parse(d.questLines||"[]");}catch{}
       for(const row of (data?.lines?.length?data.lines:fallback).slice(0,24))if(typeof row==="string")line(row);
       if(!data?.lines?.length&&!fallback.length)line("Details in Wowhead öffnen.");
@@ -117,6 +117,19 @@
     if(t.tagName==="BUTTON"||lastPointer==="touch"){e.preventDefault();e.stopPropagation();if(active===t&&pinned)hide();else show(t,true);}
   });
   document.addEventListener("keydown",e=>{if(e.key==="Escape")hide();});
-  document.addEventListener("error",e=>{const img=e.target;if(!(img instanceof HTMLImageElement))return;if(img.hasAttribute("data-icon-fallback")&&!img.dataset.fallbackUsed){img.dataset.fallbackUsed="1";img.src="/static/icon-fallback.svg";}else if(img.hasAttribute("data-render-fallback")){const fallback=img.dataset.renderFallback;if(fallback&&!img.dataset.fallbackUsed&&img.src!==fallback){img.dataset.fallbackUsed="1";img.src=fallback;}else{img.hidden=true;const msg=img.parentElement.querySelector(".render-unavailable");if(msg)msg.hidden=false;}}},true);
+  function imageError(img){
+    if(!(img instanceof HTMLImageElement))return;
+    if(img.hasAttribute("data-icon-fallback")){
+      if(!img.dataset.fallbackUsed&&img.dataset.iconFallback){img.dataset.fallbackUsed="1";img.src=img.dataset.iconFallback;}
+      else if(img.dataset.fallbackUsed!=="2"){img.dataset.fallbackUsed="2";img.src="/static/icon-fallback.svg";}
+    }else if(img.hasAttribute("data-render-fallback")){
+      let options=[];try{options=JSON.parse(img.dataset.renderFallback);}catch{}
+      const idx=Number(img.dataset.fallbackUsed||0);
+      if(Array.isArray(options)&&idx<options.length&&options[idx]){img.dataset.fallbackUsed=String(idx+1);img.src=options[idx];}
+      else{img.hidden=true;const msg=img.parentElement.querySelector(".render-unavailable");if(msg)msg.hidden=false;}
+    }
+  }
+  document.addEventListener("error",e=>imageError(e.target),true);
+  for(const img of document.querySelectorAll("img[data-icon-fallback],img[data-render-fallback]"))if(img.complete&&!img.naturalWidth)imageError(img);
   addEventListener("resize",position);addEventListener("scroll",position,true);
 })();

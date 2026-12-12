@@ -813,10 +813,13 @@ def install(app, connect, valid):
         key=person["name"].casefold()
         privileged=owner(obj)
         profs=[];recipe_list=[];wish=[];loot_rows=[]
+        with connect() as db:can_claim=bool(g.user and member_of(db,gid,g.user["id"]))
+        claimed=one("SELECT user_id FROM character_claims WHERE guild_id=? AND character_key=?",(gid,key))
+        own=bool(claimed and g.user and claimed["user_id"]==g.user["id"] and can_claim)
         items={}
-        if privileged or recipes_visible(obj) or module_visible(obj,"wishlist") or module_visible(obj,"loot"):
+        if privileged or own or recipes_visible(obj) or module_visible(obj,"wishlist") or module_visible(obj,"loot"):
             items={r["id"]:dict(r) for r in rows("SELECT * FROM item_catalog")}
-        if privileged or recipes_visible(obj):
+        if privileged or own or recipes_visible(obj):
             crafter=one("SELECT payload FROM ginvite_crafters WHERE guild_id=? AND character_key=?",(gid,key))
             if crafter:
                 data=json.loads(crafter["payload"]);profs=data["professions"]
@@ -828,13 +831,10 @@ def install(app, connect, valid):
                 if v["character"].casefold()!=key:continue
                 meta=items.get(v["itemId"],{})
                 target.append(dict(v,itemName=meta.get("name","Item #"+str(v["itemId"])),icon=meta.get("icon",FALLBACK),quality=meta.get("quality",1)))
-        with connect() as db:can_claim=bool(g.user and member_of(db,gid,g.user["id"]))
-        claimed=one("SELECT user_id FROM character_claims WHERE guild_id=? AND character_key=?",(gid,key))
         # Optional Blizzard API is consulted only for an authorized visible profile.
         from armory import equipment
         from armory_v2 import SECTIONS, section_data, history, attach_layouts, record_stats, stat_history, equipment_layout
         visibility=one("SELECT public_sections FROM armory_visibility WHERE guild_id=?",(gid,))
-        own=bool(claimed and g.user and claimed["user_id"]==g.user["id"] and can_claim)
         permitted=set(SECTIONS)|{"gear"} if privileged or own else set(json.loads(visibility["public_sections"])) if visibility else {"gear","character-media"}
         if not (privileged or own or recipes_visible(obj)):permitted.discard("professions")
         # Completed quest data is controlled by the same quest visibility setting.

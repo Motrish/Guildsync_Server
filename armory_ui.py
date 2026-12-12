@@ -57,8 +57,8 @@ REPUTATION_GROUPS={
 "Hauptstädte – Allianz":{47,54,69,72,930},
 "Hauptstädte – Horde":{68,76,81,530,911},
 "Dampfdruckkartell (Steamwheedle)":{21,369,470,577},
-"Schlachtfelder":{509,510,529,730,729,890,889},
-"Raid- und Endgamefraktionen":{270,576,589,609,749,809,910,1119},
+"Schlachtfelder":{509,510,730,729,890,889},
+"Raid- und Endgamefraktionen":{270,529,576,589,609,749,809,910},
 }
 def reputation_groups(rows):
     groups={}
@@ -94,6 +94,7 @@ def merge_professions(blizzard,ginvite,recipes,q=""):
         pid=r.get("professionId");name=r.get("profession") or PROFESSIONS.get(pid,("","Unbekannter Beruf"))[1]
         k=pid or name.casefold()
         entry=result.setdefault(k,dict(id=pid or 0,name=name,skill=None,maximum=None,sources=["Ginvite"],recipes={}))
+        if "Ginvite" not in entry["sources"]:entry["sources"].append("Ginvite")
         nk=r["name"].casefold()
         previous=entry["recipes"].get(nk)
         entry["recipes"][nk]=dict(r,source="Blizzard + Ginvite" if previous else "Ginvite")
@@ -181,13 +182,16 @@ def clean_icon(data):
 def clean_quest_detail(data):
     # Only game-data text; never HTML or links supplied by an upstream.
     lines=[]
-    for key in ("description","log_description","objectives"):
+    for key in ("description","log_description","objectives","objective_text"):
         value=data.get(key)
         if isinstance(value,str) and value:lines.append(value[:2000])
         elif isinstance(value,list):
             for v in value[:20]:
                 s=label(obj(v).get("description")) or label(v)
                 if s:lines.append(s)
+        elif isinstance(value,dict):
+            s=label(value.get("description")) or label(value)
+            if s:lines.append(s)
     return {"name":label(data.get("title")) or label(data.get("name")),"lines":lines[:24],"zone":label(data.get("category"))}
 TALENT_BACKGROUNDS={71:161,72:164,73:163,65:382,66:383,70:381,253:361,254:363,255:362,259:182,260:181,261:183,256:201,257:202,258:203,262:261,263:263,264:262,62:81,63:41,64:61,265:302,266:303,267:301,102:283,103:281,104:281,105:282}
 def talent_background(spec):
