@@ -70,6 +70,9 @@ def install(app, connect, valid):
         db.executescript(ARMORY_SCHEMA)
         from armory_v2 import SCHEMA as ARMORY_V2_SCHEMA
         db.executescript(ARMORY_V2_SCHEMA)
+        from armory_ui import SCHEMA as ARMORY_UI_SCHEMA
+        db.executescript(ARMORY_UI_SCHEMA)
+        db.execute("DELETE FROM armory_sections WHERE section IN ('achievements','collections/mounts','collections/pets','collections/toys')")
         from battlenet import SCHEMA as BNET_SCHEMA
         db.executescript(BNET_SCHEMA)
         initialize_assets(db)
@@ -91,6 +94,8 @@ def install(app, connect, valid):
         for realm,name in db.execute("SELECT realm,guild FROM snapshots").fetchall():
             db.execute("INSERT OR IGNORE INTO guilds(id,realm,name) VALUES (?,?,?)",(secrets.token_urlsafe(15),realm,name))
         app.secret_key = db.execute("SELECT value FROM portal_config WHERE name='session_secret'").fetchone()[0]
+    from armory_ui import install_ui_assets
+    install_ui_assets(app,connect)
     app.config.update(SESSION_COOKIE_HTTPONLY=True,SESSION_COOKIE_SECURE=True,SESSION_COOKIE_SAMESITE="Lax",PERMANENT_SESSION_LIFETIME=dt.timedelta(hours=12))
 
     app.config.setdefault("PASSKEY_ORIGIN",os.environ.get("GUILDWATCH_PASSKEY_ORIGIN","https://guildsync.motrish.de"))
@@ -190,7 +195,7 @@ def install(app, connect, valid):
         response.headers["X-Frame-Options"]="DENY"
         response.headers["Referrer-Policy"]="no-referrer"
         response.headers["Cache-Control"]="private, no-store"
-        response.headers["Content-Security-Policy"]="default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https://render.worldofwarcraft.com; frame-ancestors 'none'; form-action 'self'; base-uri 'none'"
+        response.headers["Content-Security-Policy"]="default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https://render.worldofwarcraft.com https://wow.zamimg.com; frame-ancestors 'none'; form-action 'self'; base-uri 'none'"
         return response
 
     @app.errorhandler(400)
@@ -502,7 +507,7 @@ def install(app, connect, valid):
         uid=g.user["id"]
         configured=bool(one("SELECT 1 FROM admin_mfa WHERE user_id=?",(uid,)))
         pending=one("SELECT secret FROM totp_enrollment WHERE binding=? AND user_id=? AND expires>?",(digest(session["sid"]),uid,int(time.time()))) if not configured else None
-        return render_template("portal.html",view="account",totp_enabled=configured,totp_pending=pending["secret"] if pending else "",passkeys=rows("SELECT credential_id,label,rp_id,created,last_used FROM passkeys WHERE user_id=? ORDER BY created",(uid,)),feeds=rows("SELECT p.digest,p.character,g.name FROM personal_feeds p JOIN guilds g ON p.guild_id=g.id WHERE p.user_id=?",(g.user["id"],)))
+        return render_template("portal.html",view="account",totp_enabled=configured,totp_pending=pending["secret"] if pending else "",passkeys=rows("SELECT credential_id,label,rp_id,created,last_used FROM passkeys WHERE user_id=? ORDER BY created",(uid,)),feeds=rows("SELECT p.digest,p.character,p.guild_id,g.name FROM personal_feeds p JOIN guilds g ON p.guild_id=g.id WHERE p.user_id=?",(g.user["id"],)))
     @bp.post("/logout")
     def logout():
         with connect() as db:
@@ -773,6 +778,24 @@ def install(app, connect, valid):
         for group in claim_groups(db,obj):
             if key in {p["name"].casefold() for p in [group["main"]]+group["twinks"]}:return group
         return None
+    def profile_href(obj,name):
+        if not obj or not isinstance(name,str) or len(name)>200:return ""
+        cache=getattr(g,"profile_names",None)
+        if cache is None:cache={};g.profile_names=cache
+        gid=obj["id"]
+        if gid not in cache:
+            roster=ginvite_roster(obj) if can_view(obj) and (owner(obj) or roster_visible(obj)) else None
+            cache[gid]={p["name"].casefold():p["name"] for p in roster["characters"]} if roster else {}
+        canonical=cache[gid].get(name.casefold())
+        return url_for("portal.character_page",gid=gid,name=canonical) if canonical else ""
+    def profile_href_id(gid,name):
+        if not gid:return ""
+        objs=getattr(g,"profile_guilds",None)
+        if objs is None:objs={};g.profile_guilds=objs
+        if gid not in objs:objs[gid]=one("SELECT * FROM guilds WHERE id=?",(gid,))
+        return profile_href(objs[gid],name)
+    @app.context_processor
+    def profile_links():return dict(profile_href=profile_href,profile_href_id=profile_href_id)
     def owned_characters(uid):
         with connect() as db:
             db.row_factory=sqlite3.Row
@@ -790,10 +813,13 @@ def install(app, connect, valid):
         key=person["name"].casefold()
         privileged=owner(obj)
         profs=[];recipe_list=[];wish=[];loot_rows=[]
+        with connect() as db:can_claim=bool(g.user and member_of(db,gid,g.user["id"]))
+        claimed=one("SELECT user_id FROM character_claims WHERE guild_id=? AND character_key=?",(gid,key))
+        own=bool(claimed and g.user and claimed["user_id"]==g.user["id"] and can_claim)
         items={}
-        if privileged or recipes_visible(obj) or module_visible(obj,"wishlist") or module_visible(obj,"loot"):
+        if privileged or own or recipes_visible(obj) or module_visible(obj,"wishlist") or module_visible(obj,"loot"):
             items={r["id"]:dict(r) for r in rows("SELECT * FROM item_catalog")}
-        if privileged or recipes_visible(obj):
+        if privileged or own or recipes_visible(obj):
             crafter=one("SELECT payload FROM ginvite_crafters WHERE guild_id=? AND character_key=?",(gid,key))
             if crafter:
                 data=json.loads(crafter["payload"]);profs=data["professions"]
@@ -805,30 +831,37 @@ def install(app, connect, valid):
                 if v["character"].casefold()!=key:continue
                 meta=items.get(v["itemId"],{})
                 target.append(dict(v,itemName=meta.get("name","Item #"+str(v["itemId"])),icon=meta.get("icon",FALLBACK),quality=meta.get("quality",1)))
-        with connect() as db:can_claim=bool(g.user and member_of(db,gid,g.user["id"]))
-        claimed=one("SELECT user_id FROM character_claims WHERE guild_id=? AND character_key=?",(gid,key))
         # Optional Blizzard API is consulted only for an authorized visible profile.
         from armory import equipment
         from armory_v2 import SECTIONS, section_data, history, attach_layouts, record_stats, stat_history, equipment_layout
         visibility=one("SELECT public_sections FROM armory_visibility WHERE guild_id=?",(gid,))
-        own=bool(claimed and g.user and claimed["user_id"]==g.user["id"] and can_claim)
-        permitted=set(SECTIONS)|{"gear"} if privileged or own else set(json.loads(visibility["public_sections"])) if visibility else {"gear"}
+        permitted=set(SECTIONS)|{"gear"} if privileged or own else set(json.loads(visibility["public_sections"])) if visibility else {"gear","character-media"}
         if not (privileged or own or recipes_visible(obj)):permitted.discard("professions")
         # Completed quest data is controlled by the same quest visibility setting.
         if "quests" in permitted:permitted.add("quests/completed")
         else:permitted.discard("quests/completed")
         tab=request.args.get("tab","gear")
-        tabs=[("gear","Übersicht")]+[(k,v) for k,v in SECTIONS.items() if k in permitted and k!="character-media"]
+        if tab=="quests/completed" and "quests" in permitted:return redirect(url_for("portal.character_page",gid=gid,name=person["name"],tab="quests"))
+        if (privileged or own or recipes_visible(obj)) and profs:permitted.add("professions")
+        tabs=[("gear","Übersicht")]+[(k,v) for k,v in SECTIONS.items() if k in permitted and k not in ("character-media","quests/completed")]
         if privileged or own:tabs.append(("history","Verlauf"))
         if tab not in dict(tabs):abort(404)
         gear=equipment(connect,obj["realm"],person["name"],person.get("classToken",""),testing=app.testing) if tab in ("gear","history") and "gear" in permitted else dict(items=[],url="",message="Ausrüstung nicht freigegeben.",stamp=0)
         media=section_data(connect,obj["realm"],person["name"],"character-media",app.testing) if tab=="gear" and "character-media" in permitted else None
-        detail=section_data(connect,obj["realm"],person["name"],tab,app.testing) if tab in SECTIONS else None
+        detail=section_data(connect,obj["realm"],person["name"],tab,app.testing) if tab in SECTIONS and (tab!="professions" or privileged or own or (visibility and "professions" in json.loads(visibility["public_sections"]))) else None
+        from armory_ui import filter_stats, reputation_groups, merge_professions, grouped_quests
+        d=detail["data"] if detail else {}
+        compact_stats=filter_stats(d.get("rows",[]),person.get("classToken",""),person.get("role",""),person.get("specialization","")) if tab=="statistics" else []
+        reputations=reputation_groups(d.get("reputations",[])) if tab=="reputations" else []
+        merged_profs=merge_professions(d.get("professions",[]),profs,recipe_list,request.args.get("q","")[:150]) if tab=="professions" else []
+        quest_completed=section_data(connect,obj["realm"],person["name"],"quests/completed",app.testing) if tab=="quests" else None
+        active_quests=grouped_quests(connect,d.get("active_records",[]),app.testing) if tab=="quests" else []
+        completed_quests=grouped_quests(connect,quest_completed["data"].get("records",[]),app.testing) if quest_completed else []
         if tab=="specializations":attach_layouts(connect,obj["realm"],person["name"],detail,app.testing)
         if tab=="statistics" and (privileged or own):record_stats(connect,obj["realm"],person["name"],detail)
         gear_history=history(connect,obj["realm"],person["name"],gear) if tab in ("gear","history") and (privileged or own) else []
         stats_history=stat_history(connect,obj["realm"],person["name"]) if tab=="history" else []
-        return render_template("portal.html",view="character",armory_tab=tab,armory_tabs=tabs,armory_detail=detail,armory_media=media,gear_history=gear_history,stats_history=stats_history,gear_layout=equipment_layout(gear["items"]),guild=obj,person=person,group=group,profs=profs,character_recipes=recipe_list[:100],recipe_total=len(recipe_list),wish=wish[:100],character_loot=sorted(loot_rows,key=lambda v:-v["timestamp"])[:30],gear=gear,can_claim=can_claim,claimed=bool(claimed),own_claim=bool(claimed and g.user and claimed["user_id"]==g.user["id"]),manage=privileged)
+        return render_template("portal.html",view="character",compact_stats=compact_stats,reputation_groups=reputations,merged_profs=merged_profs,quest_completed=quest_completed,active_quests=active_quests,completed_quests=completed_quests,armory_tab=tab,armory_tabs=tabs,armory_detail=detail,armory_media=media,gear_history=gear_history,stats_history=stats_history,gear_layout=equipment_layout(gear["items"]),guild=obj,person=person,group=group,profs=profs,character_recipes=recipe_list[:100],recipe_total=len(recipe_list),wish=wish[:100],character_loot=sorted(loot_rows,key=lambda v:-v["timestamp"])[:30],gear=gear,can_claim=can_claim,claimed=bool(claimed),own_claim=bool(claimed and g.user and claimed["user_id"]==g.user["id"]),manage=privileged)
     @bp.post("/guild/<gid>/claim")
     def claim(gid):
         require_login()
@@ -1110,7 +1143,7 @@ def install(app, connect, valid):
             return redirect(url_for("portal.settings",gid=gid))
         from armory_v2 import SECTIONS
         av=one("SELECT public_sections FROM armory_visibility WHERE guild_id=?",(gid,))
-        return render_template("portal.html",view="settings",bnet_roster=one("SELECT slug,enabled,fetched FROM bnet_rosters WHERE guild_id=?",(gid,)),armory_flags=[(k,v,k in (json.loads(av["public_sections"]) if av else ["gear"])) for k,v in {"gear":"Ausrüstung",**SECTIONS}.items() if k!="quests/completed"],guild=obj,data=snapshot(obj,True),roster_visible=roster_visible(obj),recipes_visible=recipes_visible(obj),raid_roles_visible=raid_roles_visible(obj),discord_config=one("SELECT * FROM discord_config WHERE guild_id=?",(gid,)),module_flags=[(key,label[0],module_visible(obj,key)) for key,label in MODULES.items()],keys=rows("SELECT id,kind,label,created,used,revoked FROM guild_keys WHERE guild_id=? ORDER BY id DESC",(gid,)))
+        return render_template("portal.html",view="settings",bnet_roster=one("SELECT slug,enabled,fetched FROM bnet_rosters WHERE guild_id=?",(gid,)),armory_flags=[(k,v,k in (json.loads(av["public_sections"]) if av else ["gear","character-media"])) for k,v in {"gear":"Ausrüstung",**SECTIONS}.items() if k!="quests/completed"],guild=obj,data=snapshot(obj,True),roster_visible=roster_visible(obj),recipes_visible=recipes_visible(obj),raid_roles_visible=raid_roles_visible(obj),discord_config=one("SELECT * FROM discord_config WHERE guild_id=?",(gid,)),module_flags=[(key,label[0],module_visible(obj,key)) for key,label in MODULES.items()],keys=rows("SELECT id,kind,label,created,used,revoked FROM guild_keys WHERE guild_id=? ORDER BY id DESC",(gid,)))
     @bp.post("/guild/<gid>/keys")
     def create_key(gid):
         obj=manage(gid)

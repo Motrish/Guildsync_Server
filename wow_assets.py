@@ -132,6 +132,10 @@ def install_assets(app,connect):
                 if len(failed_icons)>=2048:failed_icons.clear()
                 if not file.is_file():failed_icons[name]=now+300
                 icon_lock.release()
+        # Do not let a transient busy worker permanently hide a valid known icon.
+        if not app.testing and name!=FALLBACK and name not in failed_icons:
+            from flask import redirect
+            return redirect(ICON_ROOT+name+".jpg")
         return app.send_static_file("icon-fallback.svg")
     @app.template_filter("class_icon")
     def class_icon(value):

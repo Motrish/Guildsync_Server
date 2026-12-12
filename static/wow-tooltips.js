@@ -1,6 +1,6 @@
 (() => {
   "use strict";
-  const selector="[data-wow-item],[data-wow-character],[data-wow-spell]";
+  const selector="[data-wow-item],[data-wow-character],[data-wow-spell],[data-wow-quest]";
   const tip=document.createElement("div");
   tip.className="wow-tooltip";tip.id="guildsync-wow-tooltip";tip.setAttribute("role","tooltip");tip.hidden=true;
   document.body.append(tip);
@@ -56,6 +56,23 @@
     if(d.wowStatus)line("Anmeldestatus: "+d.wowStatus);
     tip.append(el("div","wow-tooltip-footer","Guildsync · Synchronisierte Gildendaten"));position();
   }
+  function quest(target,version){
+    const d=target.dataset;
+    const render=data=>{
+      if(active!==target||generation!==version)return;
+      header(target,data?.name||d.wowName||"Quest","#ffd100");
+      let fallback=[];try{fallback=JSON.parse(d.questLines||"[]");}catch{}
+      for(const row of (data?.lines?.length?data.lines:fallback).slice(0,24))if(typeof row==="string")line(row);
+      if(!data?.lines?.length&&!fallback.length)line("Details in Wowhead öffnen.");
+      tip.append(el("div","wow-tooltip-footer",data?.lines?.length?"Blizzard · Questdaten":"Forever-Questkatalog · Wowhead-Link"));position();
+    };
+    render(null);
+    const url=d.questUrl;
+    if(!url||!url.startsWith("/assets/armory/"))return;
+    if(cache.has(url)){render(cache.get(url));return;}
+    if(!pending.has(url))pending.set(url,fetch(url,{credentials:"same-origin",headers:{Accept:"application/json"}}).then(r=>r.ok?r.json():null).catch(()=>null).then(data=>{pending.delete(url);if(data?.lines?.length)cache.set(url,data);return data;}));
+    pending.get(url).then(render);
+  }
   function spell(target){
     const d=target.dataset;
     header(target,d.wowName||"Zauber #"+d.wowSpell,"#ffd100");
@@ -79,6 +96,7 @@
     tip.classList.toggle("touch-open",keep&&lastPointer==="touch");
     tip.hidden=false;target.setAttribute("aria-describedby",tip.id);
     if(target.dataset.wowCharacter){character(target);return;}
+    if(target.dataset.wowQuest){quest(target,version);return;}
     if(target.dataset.wowSpell){spell(target);return;}
     const id=target.dataset.wowItem;
     item(target,cache.get(id));
@@ -92,11 +110,26 @@
   document.addEventListener("focusin",e=>{const t=targetOf(e);if(t)show(t);});
   document.addEventListener("focusout",e=>{if(active===targetOf(e)&&!pinned&&!tip.contains(e.relatedTarget))hide();});
   document.addEventListener("click",e=>{const t=targetOf(e);if(!t)return;
+    if(t.tagName==="A"&&t.dataset.wowCharacter){hide();return;}
     if(t.classList.contains("craft-ref")&&lastPointer!=="touch"){
       e.preventDefault();e.stopPropagation();const details=t.closest("details");if(details)details.open=!details.open;show(t);return;
     }
     if(t.tagName==="BUTTON"||lastPointer==="touch"){e.preventDefault();e.stopPropagation();if(active===t&&pinned)hide();else show(t,true);}
   });
   document.addEventListener("keydown",e=>{if(e.key==="Escape")hide();});
+  function imageError(img){
+    if(!(img instanceof HTMLImageElement))return;
+    if(img.hasAttribute("data-icon-fallback")){
+      if(!img.dataset.fallbackUsed&&img.dataset.iconFallback){img.dataset.fallbackUsed="1";img.src=img.dataset.iconFallback;}
+      else if(img.dataset.fallbackUsed!=="2"){img.dataset.fallbackUsed="2";img.src="/static/icon-fallback.svg";}
+    }else if(img.hasAttribute("data-render-fallback")){
+      let options=[];try{options=JSON.parse(img.dataset.renderFallback);}catch{}
+      const idx=Number(img.dataset.fallbackUsed||0);
+      if(Array.isArray(options)&&idx<options.length&&options[idx]){img.dataset.fallbackUsed=String(idx+1);img.src=options[idx];}
+      else{img.hidden=true;const msg=img.parentElement.querySelector(".render-unavailable");if(msg)msg.hidden=false;}
+    }
+  }
+  document.addEventListener("error",e=>imageError(e.target),true);
+  for(const img of document.querySelectorAll("img[data-icon-fallback],img[data-render-fallback]"))if(img.complete&&!img.naturalWidth)imageError(img);
   addEventListener("resize",position);addEventListener("scroll",position,true);
 })();

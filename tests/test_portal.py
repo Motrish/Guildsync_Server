@@ -9,7 +9,7 @@ class PortalTest(unittest.TestCase):
     def setUp(self):
         app.config.update(TESTING=True,SESSION_COOKIE_SECURE=False,PASSKEY_ORIGIN='https://guildsync.motrish.de',GUILD_STORAGE_LIMIT=16*1024*1024,GUILD_DAILY_UPLOAD_LIMIT=64*1024*1024)
         with connect() as db:
-            for table in ("bnet_claims","bnet_characters","bnet_state","bnet_rosters","armory_visibility","armory_stat_history","armory_history","armory_static","armory_sections","armory_section_attempt","account_calendars","character_claims","claim_requests","armory_attempt","armory_cache","passkey_challenges","passkeys","totp_enrollment","web_sessions","admin_mfa","security_audit","upload_budget","discord_raid_posts","discord_baseline","discord_seen","discord_config","raid_role_visibility","guild_view_data","guild_view_visibility","item_tooltips","item_catalog","ginvite_crafters","recipe_visibility","recipe_catalog","ginvite_rosters","ginvite_visibility","personal_feeds","hidden_events","members","guild_keys","guilds","users","attempts","snapshots"):
+            for table in ("armory_quest_catalog","bnet_claims","bnet_characters","bnet_state","bnet_rosters","armory_visibility","armory_stat_history","armory_history","armory_static","armory_sections","armory_section_attempt","account_calendars","character_claims","claim_requests","armory_attempt","armory_cache","passkey_challenges","passkeys","totp_enrollment","web_sessions","admin_mfa","security_audit","upload_budget","discord_raid_posts","discord_baseline","discord_seen","discord_config","raid_role_visibility","guild_view_data","guild_view_visibility","item_tooltips","item_catalog","ginvite_crafters","recipe_visibility","recipe_catalog","ginvite_rosters","ginvite_visibility","personal_feeds","hidden_events","members","guild_keys","guilds","users","attempts","snapshots"):
                 db.execute("DELETE FROM "+table)
             db.execute("INSERT INTO users(id,username,password,admin) VALUES (1,'leader',?,1)",(generate_password_hash("test-password-123"),))
             db.execute("INSERT INTO guilds(id,realm,name,owner,approved,visibility,calendar,names,statuses) VALUES ('g1','Forever','Guild A',1,1,'public',1,1,1)")
@@ -571,3 +571,59 @@ class CharacterProfileTests(PortalTest):
         result=clean("quests/completed",completed,"test-mage","eu")
         self.assertEqual(result["total"],2)
         self.assertEqual(result["names"],["Erledigt","#456"])
+
+    def test_character_ui_filtered_stats_and_merged_professions(self):
+        from armory_ui import filter_stats,merge_professions,reputation_groups
+        source=[dict(key="attack_power",name="Angriffskraft",value="effective: 300 · base: 100"),dict(key="spell_healing",name="Zauberheilung",value="500"),dict(key="melee_haste",name="Melee haste",value="value: 6.5"),dict(key="health",name="Lebenspunkte",value="3000")]
+        warrior=filter_stats(source,"WARRIOR")
+        self.assertEqual({r["key"] for r in warrior},{"attack_power","melee_haste","health"})
+        self.assertEqual(next(r for r in warrior if r["key"]=="attack_power")["value"],"300")
+        merged=merge_professions([dict(id=186,name="Bergbau",skill=295,maximum=300,recipes=["Kupfer verhütten","Bronze verhütten"])],[dict(professionId=186,name="Mining",skill=300,maxSkill=300)],[dict(professionId=186,profession="Bergbau",name="Kupfer verhütten",itemId=2840,quality=1)])
+        self.assertEqual(merged[0]["skill"],300)
+        self.assertEqual(merged[0]["count"],2)
+        self.assertEqual(merged[0]["sources"],["Blizzard","Ginvite"])
+        self.assertIn("Dampfdruckkartell",reputation_groups([dict(id=21,name="Beutebucht")])[0][0])
+        self.assertEqual(reputation_groups([dict(id=529,name="Argentumdämmerung")])[0][0],"Raid- und Endgamefraktionen")
+    def test_character_ui_quest_catalog_and_media(self):
+        from armory_ui import quest_records,grouped_quests,icon_url
+        from armory_v2 import clean
+        import json
+        with connect() as db:db.execute("INSERT INTO armory_quest_catalog VALUES (?,?,?,?,?)",(42,"Quest A","Westfall",10,json.dumps(["Objective"])))
+        qs=quest_records([dict(quest=dict(id=42,name="Quest A")),dict(id=43,name="Quest B")])
+        self.assertEqual([x[0] for x in grouped_quests(connect,qs,True)],["Westfall","Zone unbekannt"])
+        self.assertEqual(icon_url("https://render.worldofwarcraft.com/forever/icons/56/inv_misc_01.jpg"),"https://render.worldofwarcraft.com/forever/icons/56/inv_misc_01.jpg")
+        self.assertEqual(icon_url("https://render.worldofwarcraft.com.evil.invalid/forever/icons/56/inv_misc_01.jpg"),"")
+        with self.assertRaises(ValueError):clean("character-media",dict(assets=[]),"test","eu")
+        m=clean("character-media",dict(assets=[dict(key="main-raw",value="render.worldofwarcraft.com/forever-eu/character/20/123-main-raw.png"),dict(key="main-sd-raw",value="render.worldofwarcraft.com/forever-eu/character/20/123-main-sd-raw.png")]),"test","eu")
+        self.assertEqual(len(m["fallbacks"]),1)
+        self.assertEqual(self.c.get("/assets/armory/eu/item/42/bad-signature").status_code,404)
+    def test_character_links_respect_roster_visibility(self):
+        import json
+        with connect() as db:
+            db.execute("INSERT INTO ginvite_visibility VALUES ('g1',1)")
+            db.execute("INSERT INTO ginvite_rosters VALUES (?,?,?)",("g1",int(time.time()),json.dumps([dict(name="Testmage",level=60,classToken="MAGE")])))
+        self.assertEqual(self.upload().status_code,200)
+        html=self.c.get("/guild/g1").get_data(as_text=True)
+        self.assertIn('href="/guild/g1/character/Testmage"',html)
+        with connect() as db:db.execute("UPDATE ginvite_visibility SET visible=0 WHERE guild_id='g1'")
+        html=self.c.get("/guild/g1").get_data(as_text=True)
+        self.assertNotIn('href="/guild/g1/character/Testmage"',html)
+        self.assertEqual(self.c.get("/guild/g1/character/Testmage").status_code,404)
+    def test_character_removed_tabs_and_combined_quests(self):
+        import json
+        stamp=int(time.time())
+        with connect() as db:
+            db.execute("UPDATE guilds SET realm='Forever:EU:PvE:Alliance' WHERE id='g1'")
+            db.execute("INSERT INTO ginvite_visibility VALUES ('g1',1)")
+            db.execute("INSERT INTO ginvite_rosters VALUES (?,?,?)",("g1",stamp,json.dumps([dict(name="Test Mage",level=60,classToken="MAGE")])))
+            db.execute("INSERT INTO armory_visibility VALUES (?,?)",("g1",'["quests","achievements","collections/mounts"]'))
+            db.execute("INSERT INTO armory_sections VALUES (?,?,?,?,?)",("eu","test-mage","quests",stamp,json.dumps(dict(active_count=1,active_records=[dict(id=42,name="Active Quest",zone="Westfall",level=10,status="")]))))
+            db.execute("INSERT INTO armory_sections VALUES (?,?,?,?,?)",("eu","test-mage","quests/completed",stamp,json.dumps(dict(total=1,records=[dict(id=43,name="Done Quest",zone="Westfall",level=10,status="")]))))
+        path="/guild/g1/character/Test%20Mage"
+        html=self.c.get(path+"?tab=quests").get_data(as_text=True)
+        self.assertIn("Active Quest",html)
+        self.assertIn("Done Quest",html)
+        self.assertIn("Westfall",html)
+        self.assertNotIn("tab=achievements",html)
+        self.assertEqual(self.c.get(path+"?tab=achievements").status_code,404)
+        self.assertEqual(self.c.get(path+"?tab=quests/completed").status_code,302)

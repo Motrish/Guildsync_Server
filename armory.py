@@ -182,6 +182,6 @@ def equipment(connect,realm,name,class_token="",testing=False):
         with connect() as db:
             for v in old[1]:
                 item=db.execute("SELECT icon FROM item_catalog WHERE id=?",(v["id"],)).fetchone()
-                v["icon"]=item[0] if item else "inv_misc_questionmark"
+                v["icon"]=item[0] if item and item[0] else "inv_misc_questionmark"
         result["items"]=old[1]
     return result
