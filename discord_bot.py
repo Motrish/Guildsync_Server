@@ -15,6 +15,7 @@ from discord_support import recipe_question, rank_recipes, stable_key
 from recipes import search_recipes, refresh_catalog
 from wow_assets import refresh_items
 from characters import role_labels
+from discord_visuals import class_token, character_name, class_map_for, provision_icons, loot_embed
 
 logging.basicConfig(level=logging.INFO)
 log=logging.getLogger("guildsync.discord")
@@ -64,7 +65,9 @@ def plain(s,limit=250):
     # Avoid user-provided markdown, mentions and invisible controls.
     s="".join(ch for ch in str(s) if ord(ch)>=32)
     return discord.utils.escape_mentions(discord.utils.escape_markdown(s))[:limit]
-def raid_embed(e,c,role_map):
+def raid_embed(e,c,role_map,class_map=None,icons=None):
+    class_map=class_map or {}
+    icons=icons or {}
     title=plain(e["title"],240)
     embed=discord.Embed(title=title or "Gildenveranstaltung",url=BASE+"/guild/"+c["guild_id"],color=0xc6a568)
     embed.description="<t:"+str(time_stamp(e["startTime"],c))+":F>"
@@ -78,14 +81,15 @@ def raid_embed(e,c,role_map):
             for p in ps:
                 label=STATUS.get(p.get("status"),"Unbekannt")
                 role=" / ".join(role_labels(role_map.get(p["name"].casefold(),"")))
-                name=plain(p["name"],80)
-                cls=plain(p.get("className",""),35)
+                token=class_token(p.get("classToken"),p.get("class"),p.get("className"),class_map.get(p["name"].casefold()))
+                name=character_name(p["name"],token,icons)
+                cls="" if token in icons else plain(p.get("className","") or token,35)
                 suffix=" · ".join(x for x in (cls,role) if x)
-                groups.setdefault(label,[]).append(name+(" · "+suffix if suffix else ""))
+                groups.setdefault(label,[]).append((p["name"].casefold(),name+(" · "+suffix if suffix else "")))
             for label,names in groups.items():
                 # Stay comfortably inside Discord's field and aggregate limits.
                 buf=[]; size=0
-                for name in sorted(names,key=str.casefold):
+                for _,name in sorted(names):
                     if size+len(name)+2>420:break
                     buf.append(name);size+=len(name)+2
                 if len(buf)<len(names):buf.append(f"… +{len(names)-len(buf)} weitere")
@@ -103,21 +107,33 @@ def lookup(c,query):
     items={r["id"]:r for r in rows("SELECT * FROM item_catalog")}
     all_recipes,_=search_recipes(crafters,catalog,items=items)
     return rank_recipes(all_recipes,query)
-def answer(matches):
+def answer(matches,class_map=None,icons=None):
+    class_map=class_map or {}
+    icons=icons or {}
     if not matches:return "Kein passendes Rezept in den synchronisierten Gildendaten gefunden."
     lines=[]
+    footer="\n\n*Gespeicherte Daten – keine Live-Verfügbarkeit.*"
     for r in matches:
         people=r["crafters"]
-        names=", ".join(plain(p["name"],60) for p in people[:12])
-        if len(people)>12:names+=f" (+{len(people)-12})"
-        lines.append("**"+plain(r["name"],100)+"** ("+plain(r["profession"],60)+")\n"+names)
-    return ("\n\n".join(lines)+"\n\n*Gespeicherte Daten – keine Live-Verfügbarkeit.*")[:1900]
+        header="**"+plain(r["name"],100)+"** ("+plain(r["profession"],60)+")\n"
+        budget=1900-len(footer)-len("\n\n".join(lines))-len(header)-2
+        names=[]
+        for p in people[:12]:
+            token=class_token(p.get("classToken"),class_map.get(p["name"].casefold()))
+            name=character_name(p["name"],token,icons,60)
+            if len(", ".join(names+[name]))+20>budget:break
+            names.append(name)
+        if not names and people:break
+        omitted=len(people)-len(names)
+        lines.append(header+", ".join(names)+(f" (+{omitted})" if omitted else ""))
+    return "\n\n".join(lines)+footer
 
 class GuildsyncBot(discord.Client):
     def __init__(self):
         super().__init__(intents=intents,allowed_mentions=MENTIONS)
         self.tree=app_commands.CommandTree(self)
         self.cooldowns={}
+        self.class_icons={}
         self.lookup_lock=asyncio.Lock()
         @self.tree.command(name="rezept",description="Handwerker für ein WoW-Rezept suchen")
         @app_commands.describe(suche="Rezeptname, Gegenstand oder ID")
@@ -136,6 +152,13 @@ class GuildsyncBot(discord.Client):
         try:await self.tree.sync()
         except discord.HTTPException:log.exception("Could not register slash command")
         self.sync_loop.start()
+        self.class_icon_loop.start()
+    @tasks.loop(minutes=5)
+    async def class_icon_loop(self):
+        await provision_icons(self,self.class_icons)
+    @class_icon_loop.before_loop
+    async def before_class_icons(self):
+        await self.wait_until_ready()
     def recipe_config(self,guild_id,channel_id):
         if not guild_id or not channel_id:return None
         return next((c for c in configs() if active(c) and c["server_id"]==str(guild_id) and c["recipe_channel"]==str(channel_id)),None)
@@ -152,7 +175,7 @@ class GuildsyncBot(discord.Client):
                 return "Rezeptabfrage momentan nicht verfügbar."
         latest=current_config(c["guild_id"])
         if not active(latest) or latest["server_id"]!=c["server_id"] or latest["recipe_channel"]!=c["recipe_channel"]:return "Rezeptabfrage wurde deaktiviert."
-        return answer(matches)
+        return answer(matches,await asyncio.to_thread(class_map_for,one,c),self.class_icons)
     async def on_message(self,message):
         if not READ_CONTENT or not message.guild or message.author.bot or message.webhook_id:return
         c=self.recipe_config(message.guild.id,message.channel.id)
@@ -190,11 +213,12 @@ class GuildsyncBot(discord.Client):
                 await self.remove_post(p)
         if not channel:return
         role_map=roles(c) if c["participant_names"] else {}
+        class_map=class_map_for(one,c) if c["participant_names"] else {}
         for e in selected:
             latest=current_config(gid)
             if not active(latest) or any(latest[k]!=c[k] for k in ("server_id","raid_channel","participant_names")):return
             if one("SELECT 1 FROM hidden_events WHERE guild_id=? AND event_id=?",(gid,e["id"])):continue
-            embed=raid_embed(e,c,role_map)
+            embed=raid_embed(e,c,role_map,class_map,self.class_icons)
             fingerprint=stable_key(embed.to_dict())
             p=one("SELECT * FROM discord_raid_posts WHERE guild_id=? AND event_id=?",(gid,e["id"]))
             if p and p["channel_id"]==str(channel.id) and p["server_id"]==c["server_id"] and p["fingerprint"]==fingerprint:continue
@@ -212,6 +236,7 @@ class GuildsyncBot(discord.Client):
         channel=await self.channel(c,"news_channel")
         if not channel:return
         gid=c["guild_id"]; channel_id=str(channel.id)
+        class_map=class_map_for(one,c) if c["loot_news"] else {}
         for kind,enabled,entries in (("event",c["event_news"],upcoming),("loot",c["loot_news"],loot(c) if c["loot_news"] else [])):
             if not enabled:continue
             # Do not baseline until a real source snapshot exists.
@@ -227,6 +252,7 @@ class GuildsyncBot(discord.Client):
                 if one("SELECT 1 FROM discord_seen WHERE guild_id=? AND kind=? AND channel=? AND event_key=?",(gid,kind,channel_id,key)):continue
                 latest=current_config(gid)
                 if not active(latest) or latest["news_channel"]!=channel_id or latest["server_id"]!=c["server_id"] or not latest["event_news" if kind=="event" else "loot_news"]:return
+                attachment=None
                 if kind=="event":
                     # Recheck hidden events before publication.
                     if one("SELECT 1 FROM hidden_events WHERE guild_id=? AND event_id=?",(gid,e["id"])):continue
@@ -236,12 +262,18 @@ class GuildsyncBot(discord.Client):
                     if not item:
                         await asyncio.to_thread(refresh_items,connect)
                         item=one("SELECT name,quality,icon FROM item_catalog WHERE id=?",(e["itemId"],))
-                    label=item["name"] if item else "Item #"+str(e["itemId"])
-                    embed=discord.Embed(title="Neuer Loot",description=plain(e["character"],150)+" hat **"+plain(label,220)+"** erhalten.",color=0x9a67c7,url=BASE+"/guild/"+gid)
-                    if item and item["icon"]:embed.set_thumbnail(url=BASE+"/assets/wow/"+item["icon"]+".jpg")
+                    embed,attachment=await asyncio.to_thread(loot_embed,connect,e,item,class_map,self.class_icons,BASE)
                 latest=current_config(gid)
                 if not active(latest) or latest["news_channel"]!=channel_id or latest["server_id"]!=c["server_id"] or not latest["event_news" if kind=="event" else "loot_news"]:return
-                await channel.send(embed=embed,allowed_mentions=MENTIONS)
+                if attachment and channel.permissions_for(channel.guild.me).attach_files:
+                    try:
+                        await channel.send(embed=embed,file=attachment,allowed_mentions=MENTIONS)
+                    except discord.Forbidden:
+                        embed.set_image(url=None)
+                        await channel.send(embed=embed,allowed_mentions=MENTIONS)
+                else:
+                    if attachment:embed.set_image(url=None)
+                    await channel.send(embed=embed,allowed_mentions=MENTIONS)
                 write("INSERT OR IGNORE INTO discord_seen VALUES (?,?,?,?)",(gid,kind,channel_id,key))
     @tasks.loop(seconds=30)
     async def sync_loop(self):

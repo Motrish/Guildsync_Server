@@ -91,3 +91,6 @@ The updater uses outbound GitHub access, no webhook, no GitHub credentials and n
 
 ## Rebranding and domain migration
 Guildwatch is the public name. Existing `guildsync` Compose service names, environment variables, SQLite data, calendar UIDs and host updater state are intentionally retained. Do not rename the production checkout directory or Compose project without a separate volume migration. Update the existing checkout remote using `git remote set-url origin https://github.com/Motrish/Guildwatch_Server.git`. The updated updater also accepts legacy origin URLs. Keep the existing HTTPS address until the new domain and TLS are configured; set `GUILDSYNC_PUBLIC_URL` to the new public URL only after it is live. Keep the old URL available for existing clients and subscriptions. Discord application display name and avatar are managed in the Discord Developer Portal.
+
+Discord loot embeds now link to the German Forever Wowhead item page and show the recipient, item quality, cached tooltip stats and a rendered PNG tooltip when Attach Files is permitted. The bot automatically provisions nine reusable application emojis from the same class icon source as the portal. Missing icons or class metadata fall back to text; no server emoji management permission is required. Existing loot posts are not replayed.
+

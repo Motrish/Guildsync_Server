@@ -33,3 +33,17 @@ class FeatureTests(unittest.TestCase):
         self.assertTrue(all(len(f.value)<=1024 for f in embed.fields))
         c["participant_names"]=0
         self.assertNotIn("Character",str(raid_embed(e,c,{}).to_dict()))
+
+    def test_discord_class_icons_and_tooltip(self):
+        from discord_visuals import class_token, character_name, render_tooltip
+        from discord_bot import raid_embed, answer
+        icon="<:wow_mage:123456789012345678>"
+        self.assertEqual(class_token("Magier"),"MAGE")
+        self.assertEqual(class_token("Unknown"),"")
+        self.assertEqual(character_name("Aira","MAGE",{"MAGE":icon}),icon+" Aira")
+        e=dict(id="1",title="Test",startTime="2099-12-11T20:00:00",participantsComplete=True,participants=[dict(name="Aira",status=1)])
+        c=dict(guild_id="g1",timezone="Europe/Berlin",participant_names=1)
+        self.assertIn(icon,str(raid_embed(e,c,{},{"aira":"MAGE"},{"MAGE":icon}).to_dict()))
+        self.assertIn(icon,answer([dict(name="Test",profession="Tailoring",crafters=[dict(name="Aira")])],{"aira":"MAGE"},{"MAGE":icon}))
+        data=dict(name="Krol Blade",quality=4,lines=[dict(t="+10 Stärke",r="",c="g")])
+        self.assertTrue(render_tooltip(data).read().startswith(b"\x89PNG"))
