@@ -8,6 +8,11 @@ import re
 import secrets
 import sqlite3
 import time
+import os
+from urllib.parse import urlsplit
+from webauthn import generate_registration_options, generate_authentication_options, verify_registration_response, verify_authentication_response, options_to_json
+from webauthn.helpers import base64url_to_bytes, bytes_to_base64url
+from webauthn.helpers.structs import AuthenticatorSelectionCriteria, ResidentKeyRequirement, UserVerificationRequirement, PublicKeyCredentialDescriptor
 from security import SCHEMA as SECURITY_SCHEMA, audit, new_secret, consume, charge, quota
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from flask import Blueprint, abort, flash, g, jsonify, redirect, render_template, request, session, url_for, Response
@@ -64,13 +69,20 @@ def install(app, connect, valid):
         initialize_assets(db)
         db.executescript(DISCORD_SCHEMA)
         db.executescript(SECURITY_SCHEMA)
+        db.executescript("""
+        CREATE TABLE IF NOT EXISTS totp_enrollment (binding TEXT PRIMARY KEY,user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,secret TEXT NOT NULL,expires INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS passkeys (credential_id TEXT PRIMARY KEY,user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,rp_id TEXT NOT NULL,public_key BLOB NOT NULL,sign_count INTEGER NOT NULL,label TEXT NOT NULL,created INTEGER NOT NULL,last_used INTEGER);
+        CREATE INDEX IF NOT EXISTS passkeys_user ON passkeys(user_id);
+        CREATE TABLE IF NOT EXISTS passkey_challenges (binding TEXT PRIMARY KEY,kind TEXT NOT NULL,user_id INTEGER,origin TEXT NOT NULL,challenge BLOB NOT NULL,expires INTEGER NOT NULL);
+        """)
+        db.execute("DELETE FROM portal_config WHERE name LIKE 'mfa_pending:%'")
         db.execute("INSERT OR IGNORE INTO portal_config VALUES ('session_secret',?)",(secrets.token_hex(32),))
         for realm,name in db.execute("SELECT realm,guild FROM snapshots").fetchall():
             db.execute("INSERT OR IGNORE INTO guilds(id,realm,name) VALUES (?,?,?)",(secrets.token_urlsafe(15),realm,name))
         app.secret_key = db.execute("SELECT value FROM portal_config WHERE name='session_secret'").fetchone()[0]
     app.config.update(SESSION_COOKIE_HTTPONLY=True,SESSION_COOKIE_SECURE=True,SESSION_COOKIE_SAMESITE="Lax",PERMANENT_SESSION_LIFETIME=dt.timedelta(hours=12))
 
-    app.config.setdefault("ADMIN_MFA_REQUIRED",True)
+    app.config.setdefault("PASSKEY_ORIGIN",os.environ.get("GUILDWATCH_PASSKEY_ORIGIN","https://guildsync.motrish.de"))
     app.config.setdefault("GUILD_STORAGE_LIMIT",16*1024*1024)
     app.config.setdefault("GUILD_DAILY_UPLOAD_LIMIT",64*1024*1024)
     def session_record(db,verified=True):
@@ -79,15 +91,14 @@ def install(app, connect, valid):
         db.row_factory=sqlite3.Row
         row=db.execute("SELECT u.*,s.verified,s.credential FROM web_sessions s JOIN users u ON u.id=s.user_id WHERE s.digest=? AND s.expires>?",(digest(sid),int(time.time()))).fetchone()
         if not row or row["credential"]!=digest(row["password"]) or (verified and not row["verified"]):return None
-        if verified and row["admin"] and app.config["ADMIN_MFA_REQUIRED"] and not db.execute("SELECT 1 FROM admin_mfa WHERE user_id=?",(row["id"],)).fetchone():return None
         return row
     def begin_login(uid,password_hash,admin):
         sid=secrets.token_urlsafe(32)
-        pending=bool(admin and app.config["ADMIN_MFA_REQUIRED"])
         with connect() as db:
             db.execute("BEGIN IMMEDIATE")
             current=db.execute("SELECT password,admin FROM users WHERE id=?",(uid,)).fetchone()
             if not current or current[0]!=password_hash or current[1]!=admin:abort(403)
+            pending=bool(db.execute("SELECT 1 FROM admin_mfa WHERE user_id=?",(uid,)).fetchone())
             db.execute("DELETE FROM web_sessions WHERE expires<=?",(int(time.time()),))
             if session.get("sid"):db.execute("DELETE FROM web_sessions WHERE digest=?",(digest(session["sid"]),))
             db.execute("INSERT INTO web_sessions VALUES (?,?,?,?,?)",(digest(sid),uid,int(time.time())+(600 if pending else 43200),int(not pending),digest(password_hash)))
@@ -256,17 +267,15 @@ def install(app, connect, valid):
     @bp.route("/mfa",methods=["GET","POST"])
     def mfa():
         with connect() as db:pending=session_record(db,False)
-        if not pending or pending["verified"] or not pending["admin"]:abort(403)
+        if not pending or pending["verified"]:abort(403)
         uid=pending["id"]
         row=one("SELECT secret FROM admin_mfa WHERE user_id=?",(uid,))
+        # Old unfinished mandatory enrollments are no longer required.
         if not row:
             with connect() as db:
-                db.execute("BEGIN IMMEDIATE")
-                current=session_record(db,False)
-                if not current or current["id"]!=uid or current["verified"]:abort(403)
-                db.execute("INSERT OR IGNORE INTO portal_config VALUES (?,?)",("mfa_pending:"+str(uid),new_secret()))
-            secret=one("SELECT value FROM portal_config WHERE name=?",("mfa_pending:"+str(uid),))["value"]
-        else:secret=row["secret"]
+                db.execute("DELETE FROM web_sessions WHERE digest=?",(digest(session["sid"]),))
+            session.clear()
+            return redirect(url_for("portal.login"))
         if request.method=="POST":
             rate("mfa:"+str(uid),8,600)
             with connect() as db:
@@ -274,20 +283,170 @@ def install(app, connect, valid):
                 current=session_record(db,False)
                 if not current or current["id"]!=uid or current["verified"]:abort(403)
                 configured=db.execute("SELECT secret FROM admin_mfa WHERE user_id=?",(uid,)).fetchone()
-                if not configured:
-                    expected=db.execute("SELECT value FROM portal_config WHERE name=?",("mfa_pending:"+str(uid),)).fetchone()
-                    if not expected or expected[0]!=secret:abort(409)
-                    db.execute("INSERT INTO admin_mfa(user_id,secret) VALUES (?,?)",(uid,secret))
-                elif configured[0]!=secret:abort(409)
-                if not consume(db,uid,secret,request.form.get("code","")):abort(403,"Ungültiger oder bereits verwendeter Code.")
-                db.execute("DELETE FROM portal_config WHERE name=?",("mfa_pending:"+str(uid),))
-                db.execute("DELETE FROM web_sessions WHERE digest=?",(digest(session["sid"]),))
-                sid=secrets.token_urlsafe(32)
-                db.execute("INSERT INTO web_sessions VALUES (?,?,?,?,?)",(digest(sid),uid,int(time.time())+43200,1,digest(current["password"])))
-                audit(db,uid,"mfa.verify" if configured else "mfa.enroll")
+                if not configured or not consume(db,uid,configured[0],request.form.get("code","")):abort(403,"Ungültiger oder bereits verwendeter Code.")
+                sid=rotate_session(db,current)
+                audit(db,uid,"mfa.verify")
             session.clear();session["sid"]=sid;session.permanent=True
             return redirect(url_for("portal.dashboard"))
-        return render_template("portal.html",view="mfa",enroll=not row,mfa_secret=secret if not row else "")
+        return render_template("portal.html",view="mfa",enroll=False,mfa_secret="")
+    def rotate_session(db,user):
+        sid=secrets.token_urlsafe(32)
+        if session.get("sid"):db.execute("DELETE FROM web_sessions WHERE digest=?",(digest(session["sid"]),))
+        db.execute("DELETE FROM web_sessions WHERE expires<=?",(int(time.time()),))
+        db.execute("INSERT INTO web_sessions VALUES (?,?,?,?,?)",(digest(sid),user["id"],int(time.time())+43200,1,digest(user["password"])))
+        return sid
+    def verify_password(user):
+        password=request.form.get("password","")
+        if not 1<=len(password)<=128 or not check_password_hash(user["password"],password):abort(403,"Passwort ungültig.")
+    def verify_security(db,user):
+        verify_password(user)
+        configured=db.execute("SELECT secret FROM admin_mfa WHERE user_id=?",(user["id"],)).fetchone()
+        if configured and not consume(db,user["id"],configured[0],request.form.get("code","")):abort(403,"Ungültiger oder bereits verwendeter Einmalcode.")
+    @bp.post("/account/totp/start")
+    def totp_start():
+        require_login()
+        rate("security:"+str(g.user["id"]),12,600)
+        with connect() as db:
+            user=write_user(db)
+            verify_password(user)
+            if db.execute("SELECT 1 FROM admin_mfa WHERE user_id=?",(user["id"],)).fetchone():abort(409)
+            db.execute("DELETE FROM totp_enrollment WHERE expires<=? OR user_id=?",(int(time.time()),user["id"]))
+            db.execute("INSERT INTO totp_enrollment VALUES (?,?,?,?)",(digest(session["sid"]),user["id"],new_secret(),int(time.time())+600))
+        return redirect(url_for("portal.account"))
+    @bp.post("/account/totp/enable")
+    def totp_enable():
+        require_login()
+        rate("security:"+str(g.user["id"]),12,600)
+        with connect() as db:
+            user=write_user(db)
+            verify_password(user)
+            pending=db.execute("SELECT secret FROM totp_enrollment WHERE binding=? AND user_id=? AND expires>?",(digest(session["sid"]),user["id"],int(time.time()))).fetchone()
+            if not pending or db.execute("SELECT 1 FROM admin_mfa WHERE user_id=?",(user["id"],)).fetchone():abort(409)
+            db.execute("INSERT INTO admin_mfa(user_id,secret) VALUES (?,?)",(user["id"],pending[0]))
+            if not consume(db,user["id"],pending[0],request.form.get("code","")):abort(403,"Ungültiger Einmalcode.")
+            db.execute("DELETE FROM totp_enrollment WHERE user_id=?",(user["id"],))
+            db.execute("DELETE FROM web_sessions WHERE user_id=?",(user["id"],))
+            audit(db,user["id"],"mfa.enroll")
+        session.clear()
+        return redirect(url_for("portal.login"))
+    @bp.post("/account/totp/disable")
+    def totp_disable():
+        require_login()
+        rate("security:"+str(g.user["id"]),12,600)
+        with connect() as db:
+            user=write_user(db)
+            verify_security(db,user)
+            db.execute("DELETE FROM admin_mfa WHERE user_id=?",(user["id"],))
+            db.execute("DELETE FROM totp_enrollment WHERE user_id=?",(user["id"],))
+            db.execute("DELETE FROM web_sessions WHERE user_id=?",(user["id"],))
+            audit(db,user["id"],"mfa.disable")
+        session.clear()
+        return redirect(url_for("portal.login"))
+    def passkey_context():
+        origin=app.config["PASSKEY_ORIGIN"]
+        try:parts=urlsplit(origin)
+        except (ValueError,TypeError):abort(503)
+        if (parts.scheme!="https" and not (parts.scheme=="http" and parts.hostname=="localhost")) or not parts.hostname or parts.username or parts.password or parts.path or parts.query or parts.fragment:abort(503)
+        if request.host_url.rstrip("/")!=origin:abort(400,"Passkeys sind nur unter der konfigurierten HTTPS-Adresse verfügbar.")
+        return origin,parts.hostname
+    def challenge_binding(kind):
+        return digest(kind+":"+session["csrf"]+":"+str(session.get("sid","")))
+    def save_challenge(db,kind,uid,origin,challenge):
+        now=int(time.time())
+        db.execute("DELETE FROM passkey_challenges WHERE expires<=?",(now,))
+        db.execute("INSERT INTO passkey_challenges VALUES (?,?,?,?,?,?) ON CONFLICT(binding) DO UPDATE SET kind=excluded.kind,user_id=excluded.user_id,origin=excluded.origin,challenge=excluded.challenge,expires=excluded.expires",(challenge_binding(kind),kind,uid,origin,challenge,now+180))
+    def take_challenge(kind,uid,origin):
+        with connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row=db.execute("DELETE FROM passkey_challenges WHERE binding=? AND kind=? RETURNING user_id,origin,challenge,expires",(challenge_binding(kind),kind)).fetchone()
+        if not row or row[0]!=uid or row[1]!=origin or row[3]<=time.time():abort(403,"Passkey-Anfrage abgelaufen. Bitte erneut versuchen.")
+        return row[2]
+    def credential_input():
+        raw=request.form.get("credential","")
+        if not 0<len(raw)<=65536:abort(400)
+        try:
+            cred=json.loads(raw)
+            if not isinstance(cred,dict) or not isinstance(cred.get("id"),str) or not 1<=len(cred["id"])<=2048:raise ValueError()
+            client=json.loads(base64url_to_bytes(cred["response"]["clientDataJSON"]))
+            if client.get("crossOrigin") or client.get("topOrigin"):raise ValueError()
+            return cred
+        except (ValueError,TypeError,KeyError,AttributeError):abort(400,"Ungültige Passkey-Antwort.")
+    @bp.post("/account/passkeys/start")
+    def passkey_register_start():
+        require_login()
+        origin,rp=passkey_context()
+        rate("security:"+str(g.user["id"]),12,600)
+        with connect() as db:
+            user=write_user(db)
+            verify_security(db,user)
+            stored=db.execute("SELECT credential_id FROM passkeys WHERE user_id=?",(user["id"],)).fetchall()
+            if len(stored)>=20:abort(429)
+            options=generate_registration_options(rp_id=rp,rp_name="Guildwatch",user_name=user["username"],user_id=user["id"].to_bytes(8,"big"),authenticator_selection=AuthenticatorSelectionCriteria(resident_key=ResidentKeyRequirement.REQUIRED,user_verification=UserVerificationRequirement.REQUIRED),exclude_credentials=[PublicKeyCredentialDescriptor(id=base64url_to_bytes(p[0])) for p in stored],timeout=120000)
+            save_challenge(db,"register",user["id"],origin,options.challenge)
+        return jsonify(json.loads(options_to_json(options)))
+    @bp.post("/account/passkeys/finish")
+    def passkey_register_finish():
+        require_login()
+        origin,rp=passkey_context()
+        rate("passkey-register-finish:"+str(g.user["id"]),12,600)
+        challenge=take_challenge("register",g.user["id"],origin)
+        cred=credential_input()
+        try:
+            verified=verify_registration_response(credential=cred,expected_challenge=challenge,expected_origin=origin,expected_rp_id=rp,require_user_verification=True)
+        except Exception:abort(400,"Passkey konnte nicht verifiziert werden.")
+        label=request.form.get("label","").strip()[:80] or "Passkey"
+        with connect() as db:
+            user=write_user(db)
+            if db.execute("SELECT count(*) FROM passkeys WHERE user_id=?",(user["id"],)).fetchone()[0]>=20:abort(429)
+            try:
+                db.execute("INSERT INTO passkeys VALUES (?,?,?,?,?,?,?,NULL)",(bytes_to_base64url(verified.credential_id),user["id"],rp,verified.credential_public_key,verified.sign_count,label,int(time.time())))
+            except sqlite3.IntegrityError:abort(409,"Passkey bereits registriert.")
+            audit(db,user["id"],"passkey.register")
+        return jsonify(ok=True)
+    @bp.post("/login/passkey/start")
+    def passkey_login_start():
+        origin,rp=passkey_context()
+        rate("passkey-login-ip:"+str(request.remote_addr),40,600)
+        options=generate_authentication_options(rp_id=rp,user_verification=UserVerificationRequirement.REQUIRED,timeout=120000)
+        with connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            save_challenge(db,"login",None,origin,options.challenge)
+        return jsonify(json.loads(options_to_json(options)))
+    @bp.post("/login/passkey/finish")
+    def passkey_login_finish():
+        origin,rp=passkey_context()
+        rate("passkey-finish-ip:"+str(request.remote_addr),40,600)
+        challenge=take_challenge("login",None,origin)
+        cred=credential_input()
+        with connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            db.row_factory=sqlite3.Row
+            key=db.execute("SELECT * FROM passkeys WHERE credential_id=? AND rp_id=?",(cred["id"],rp)).fetchone()
+            if not key:abort(403,"Passkey-Anmeldung fehlgeschlagen.")
+            try:
+                handle=cred["response"].get("userHandle")
+                if not handle or base64url_to_bytes(handle)!=key["user_id"].to_bytes(8,"big"):raise ValueError()
+                verified=verify_authentication_response(credential=cred,expected_challenge=challenge,expected_origin=origin,expected_rp_id=rp,credential_public_key=key["public_key"],credential_current_sign_count=key["sign_count"],require_user_verification=True)
+                if bytes_to_base64url(verified.credential_id)!=key["credential_id"]:raise ValueError()
+            except Exception:abort(403,"Passkey-Anmeldung fehlgeschlagen.")
+            user=db.execute("SELECT * FROM users WHERE id=?",(key["user_id"],)).fetchone()
+            if not user:abort(403)
+            db.execute("UPDATE passkeys SET sign_count=?,last_used=? WHERE credential_id=?",(verified.new_sign_count,int(time.time()),key["credential_id"]))
+            sid=rotate_session(db,user)
+            audit(db,user["id"],"passkey.login")
+        session.clear();session["sid"]=sid;session.permanent=True
+        return jsonify(ok=True,redirect=url_for("portal.dashboard"))
+    @bp.post("/account/passkeys/revoke")
+    def passkey_revoke():
+        require_login()
+        rate("security:"+str(g.user["id"]),12,600)
+        with connect() as db:
+            user=write_user(db)
+            verify_security(db,user)
+            if not db.execute("DELETE FROM passkeys WHERE credential_id=? AND user_id=?",(request.form.get("id",""),user["id"])).rowcount:abort(404)
+            db.execute("DELETE FROM web_sessions WHERE user_id=? AND digest<>?",(user["id"],digest(session["sid"])))
+            audit(db,user["id"],"passkey.revoke")
+        return redirect(url_for("portal.account"))
     @bp.get("/security-audit")
     def security_audit():
         if not g.user or not g.user["admin"]:abort(404)
@@ -309,7 +468,10 @@ def install(app, connect, valid):
                 audit(db,current["id"],"password.change")
             session.clear()
             return redirect(url_for("portal.login"))
-        return render_template("portal.html",view="account",feeds=rows("SELECT p.digest,p.character,g.name FROM personal_feeds p JOIN guilds g ON p.guild_id=g.id WHERE p.user_id=?",(g.user["id"],)))
+        uid=g.user["id"]
+        configured=bool(one("SELECT 1 FROM admin_mfa WHERE user_id=?",(uid,)))
+        pending=one("SELECT secret FROM totp_enrollment WHERE binding=? AND user_id=? AND expires>?",(digest(session["sid"]),uid,int(time.time()))) if not configured else None
+        return render_template("portal.html",view="account",totp_enabled=configured,totp_pending=pending["secret"] if pending else "",passkeys=rows("SELECT credential_id,label,rp_id,created,last_used FROM passkeys WHERE user_id=? ORDER BY created",(uid,)),feeds=rows("SELECT p.digest,p.character,g.name FROM personal_feeds p JOIN guilds g ON p.guild_id=g.id WHERE p.user_id=?",(g.user["id"],)))
     @bp.post("/logout")
     def logout():
         with connect() as db:

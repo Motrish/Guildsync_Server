@@ -134,9 +134,10 @@ if __name__ == '__main__':
             row=db.execute("SELECT id FROM users WHERE username=? AND admin=1",(sys.argv[2],)).fetchone()
             if not row:raise SystemExit("Admin not found")
             db.execute("DELETE FROM admin_mfa WHERE user_id=?",(row[0],))
+            db.execute("DELETE FROM totp_enrollment WHERE user_id=?",(row[0],))
             db.execute("DELETE FROM portal_config WHERE name=?",("mfa_pending:"+str(row[0]),))
             db.execute("DELETE FROM web_sessions WHERE user_id=?",(row[0],))
             audit(db,row[0],"mfa.local_reset")
-        print("MFA reset; re-enrollment required.")
+        print("MFA reset; optional re-enrollment in account settings.")
     else:
         app.run(host='127.0.0.1', port=8080)
