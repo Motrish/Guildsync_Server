@@ -526,3 +526,39 @@ class CharacterProfileTests(PortalTest):
         self.assertIn("+15 Intelligenz",items[0]["tooltip"])
         self.assertIn("Aktiv: Test set bonus",items[0]["tooltip"])
         self.assertEqual(equipment_layout(items)["left"],items)
+
+    def test_bnet_callback_verified_id_and_unlink(self):
+        from unittest.mock import patch
+        from urllib.parse import urlsplit,parse_qs,urlencode
+        import json
+        origin="https://guildsync.motrish.de"
+        client=app.test_client()
+        html=client.get("/login",base_url=origin).get_data(as_text=True)
+        csrf=re.search(r'name="csrf" value="([^"]+)"',html).group(1)
+        self.assertEqual(client.post("/login",data=dict(csrf=csrf,username="leader",password="test-password-123"),base_url=origin).status_code,302)
+        html=client.get("/my-characters",base_url=origin).get_data(as_text=True)
+        csrf=re.search(r'name="csrf" value="([^"]+)"',html).group(1)
+        person=dict(id=42,slug="test-mage",name="Test Mage",level=60,classToken="MAGE")
+        with connect() as db:
+            db.execute("UPDATE guilds SET realm='Forever:EU:PvE:Alliance' WHERE id='g1'")
+            db.execute("INSERT INTO bnet_rosters VALUES (?,?,?,?,?,?)",("g1","guild-a",1,int(time.time()),0,json.dumps([person])))
+            db.execute("INSERT INTO character_claims VALUES ('g1','manual',1,'Manual')")
+        with patch.dict(os.environ,BLIZZARD_CLIENT_ID="fixture-client",BLIZZARD_CLIENT_SECRET="fixture-secret"):
+            start=client.post("/account/battlenet/start",data=dict(csrf=csrf,region="eu"),base_url=origin)
+        self.assertEqual(start.status_code,302)
+        state=parse_qs(urlsplit(start.location).query)["state"][0]
+        callback="/account/battlenet/callback?"+urlencode(dict(state=state,code="fixture-code"))
+        with patch("battlenet.exchange",return_value="fixture-access"),patch("battlenet.account_characters",return_value=[person]):
+            self.assertEqual(client.get(callback,base_url=origin).status_code,302)
+            self.assertEqual(client.get(callback,base_url=origin).status_code,403)
+        with connect() as db:
+            self.assertEqual(db.execute("SELECT character_id FROM bnet_characters").fetchone()[0],42)
+            self.assertEqual(db.execute("SELECT count(*) FROM bnet_claims").fetchone()[0],1)
+            self.assertEqual(db.execute("SELECT count(*) FROM character_claims").fetchone()[0],2)
+        html=client.get("/my-characters",base_url=origin).get_data(as_text=True)
+        csrf=re.search(r'name="csrf" value="([^"]+)"',html).group(1)
+        self.assertEqual(client.post("/account/battlenet/unlink",data=dict(csrf=csrf),base_url=origin).status_code,302)
+        with connect() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM bnet_characters").fetchone()[0],0)
+            self.assertEqual(db.execute("SELECT count(*) FROM bnet_claims").fetchone()[0],0)
+            self.assertEqual(db.execute("SELECT name FROM character_claims").fetchone()[0],"Manual")

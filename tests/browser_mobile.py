@@ -23,7 +23,7 @@ with connect() as db:
     db.execute("INSERT INTO ginvite_rosters VALUES (?,?,?)",("g1",stamp,json.dumps([dict(name="VeryLongMainCharacterName Example",level=60,role="TH",specialization="Protection / Holy",classToken="PALADIN"),dict(name="VeryLongTwinkCharacterName Example",main="VeryLongMainCharacterName Example",level=42,role="D",classToken="MAGE")])))
     db.execute("INSERT INTO ginvite_crafters VALUES (?,?,?,?)",("g1","crafter",stamp,json.dumps(dict(name="VeryLongMainCharacterName Example",updatedAt=stamp,professions=[dict(professionId=186,name="Mining",skill=300,maxSkill=300,recipes=[dict(spellId=2657,itemId=2840)])]))))
     db.execute("INSERT INTO recipe_catalog VALUES (2657,2840,'Kupfer verhütten','Smelt Copper','mining')")
-    db.execute("INSERT INTO armory_visibility VALUES (?,?)",("g1",json.dumps(["statistics","specializations"])))
+    db.execute("INSERT INTO armory_visibility VALUES (?,?)",("g1",json.dumps(["gear","statistics","specializations"])))
     slug="verylongmaincharactername-example"
     db.execute("INSERT INTO armory_cache VALUES (?,?,?,?)",("eu",slug,stamp,json.dumps([dict(id=2840,name="Sehr langer Ausrüstungsgegenstand mit Testwerten",slot="Kopf",slotType="HEAD",quality=3,level=60,tooltip=["+19 Intelligenz","Setbonus: Test"])])))
     db.execute("INSERT INTO armory_sections VALUES (?,?,?,?,?)",("eu",slug,"statistics",stamp,json.dumps(dict(rows=[dict(name="Intelligenz",value="314")]))))
@@ -60,7 +60,8 @@ try:
             visit("/guild/g1/character/VeryLongMainCharacterName%20Example?tab=statistics")
             assert page.get_by_text("314",exact=True).is_visible()
             visit("/guild/g1/character/VeryLongMainCharacterName%20Example?tab=specializations")
-            assert page.get_by_text("Testtalent",exact=True).is_visible()
+            assert page.locator(".talent-node").filter(has_text="Testtalent").is_visible()
+            assert page.locator(".talent-node strong").inner_text()=="5"
             visit("/guild/g1/roster")
             twink=page.locator(".twink-row")
             assert not twink.is_visible()

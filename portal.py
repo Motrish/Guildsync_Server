@@ -674,7 +674,8 @@ def install(app, connect, valid):
         roster=ginvite_roster(obj)
         metadata={p["name"].casefold():p for p in roster["characters"]} if roster else {}
         from armory_v2 import guild_recipes
-        bnet_recipes=guild_recipes(connect,obj["realm"],roster["characters"] if roster else [],q,prof,char)
+        av=one("SELECT public_sections FROM armory_visibility WHERE guild_id=?",(gid,))
+        bnet_recipes=guild_recipes(connect,obj["realm"],roster["characters"] if roster else [],q,prof,char) if owner(obj) or (av and "professions" in json.loads(av["public_sections"])) else []
         def enrich(person):
             known=metadata.get(person["name"].casefold(),{})
             for field in ("classToken","level","role","specialization","main"):
@@ -810,14 +811,14 @@ def install(app, connect, valid):
         from armory import equipment
         from armory_v2 import SECTIONS, section_data, history, attach_layouts, record_stats, stat_history, equipment_layout
         visibility=one("SELECT public_sections FROM armory_visibility WHERE guild_id=?",(gid,))
-        permitted=set(SECTIONS) if privileged else set(json.loads(visibility["public_sections"])) if visibility else set()
-        if not (privileged or recipes_visible(obj)):permitted.discard("professions")
         own=bool(claimed and g.user and claimed["user_id"]==g.user["id"] and can_claim)
+        permitted=set(SECTIONS)|{"gear"} if privileged or own else set(json.loads(visibility["public_sections"])) if visibility else {"gear"}
+        if not (privileged or own or recipes_visible(obj)):permitted.discard("professions")
         tab=request.args.get("tab","gear")
         tabs=[("gear","Übersicht")]+[(k,v) for k,v in SECTIONS.items() if k in permitted and k!="character-media"]
         if privileged or own:tabs.append(("history","Verlauf"))
         if tab not in dict(tabs):abort(404)
-        gear=equipment(connect,obj["realm"],person["name"],person.get("classToken",""),testing=app.testing) if tab in ("gear","history") else dict(items=[],url="",message="",stamp=0)
+        gear=equipment(connect,obj["realm"],person["name"],person.get("classToken",""),testing=app.testing) if tab in ("gear","history") and "gear" in permitted else dict(items=[],url="",message="Ausrüstung nicht freigegeben.",stamp=0)
         media=section_data(connect,obj["realm"],person["name"],"character-media",app.testing) if tab=="gear" and "character-media" in permitted else None
         detail=section_data(connect,obj["realm"],person["name"],tab,app.testing) if tab in SECTIONS else None
         if tab=="specializations":attach_layouts(connect,obj["realm"],person["name"],detail,app.testing)
@@ -1099,14 +1100,14 @@ def install(app, connect, valid):
             with connect() as db:
                 write_owner(db,gid,"guild.settings")
                 from armory_v2 import SECTIONS
-                db.execute("INSERT INTO armory_visibility VALUES (?,?) ON CONFLICT(guild_id) DO UPDATE SET public_sections=excluded.public_sections",(gid,json.dumps([k for k in SECTIONS if "armory:"+k in request.form])))
+                db.execute("INSERT INTO armory_visibility VALUES (?,?) ON CONFLICT(guild_id) DO UPDATE SET public_sections=excluded.public_sections",(gid,json.dumps([k for k in ("gear",*SECTIONS) if "armory:"+k in request.form])))
                 db.execute("INSERT INTO raid_role_visibility VALUES (?,?) ON CONFLICT(guild_id) DO UPDATE SET visible=excluded.visible",(gid,int("raidroles" in request.form)))
                 db.execute("UPDATE guilds SET visibility=?,timezone=?,description=?,names=?,counts=?,classes=?,statuses=?,levels=?,history=?,calendar=? WHERE id=?",(visibility,timezone,*flags,gid))
             flash("Einstellungen gespeichert.")
             return redirect(url_for("portal.settings",gid=gid))
         from armory_v2 import SECTIONS
         av=one("SELECT public_sections FROM armory_visibility WHERE guild_id=?",(gid,))
-        return render_template("portal.html",view="settings",bnet_roster=one("SELECT slug,enabled,fetched FROM bnet_rosters WHERE guild_id=?",(gid,)),armory_flags=[(k,v,k in (json.loads(av["public_sections"]) if av else [])) for k,v in SECTIONS.items()],guild=obj,data=snapshot(obj,True),roster_visible=roster_visible(obj),recipes_visible=recipes_visible(obj),raid_roles_visible=raid_roles_visible(obj),discord_config=one("SELECT * FROM discord_config WHERE guild_id=?",(gid,)),module_flags=[(key,label[0],module_visible(obj,key)) for key,label in MODULES.items()],keys=rows("SELECT id,kind,label,created,used,revoked FROM guild_keys WHERE guild_id=? ORDER BY id DESC",(gid,)))
+        return render_template("portal.html",view="settings",bnet_roster=one("SELECT slug,enabled,fetched FROM bnet_rosters WHERE guild_id=?",(gid,)),armory_flags=[(k,v,k in (json.loads(av["public_sections"]) if av else ["gear"])) for k,v in {"gear":"Ausrüstung",**SECTIONS}.items()],guild=obj,data=snapshot(obj,True),roster_visible=roster_visible(obj),recipes_visible=recipes_visible(obj),raid_roles_visible=raid_roles_visible(obj),discord_config=one("SELECT * FROM discord_config WHERE guild_id=?",(gid,)),module_flags=[(key,label[0],module_visible(obj,key)) for key,label in MODULES.items()],keys=rows("SELECT id,kind,label,created,used,revoked FROM guild_keys WHERE guild_id=? ORDER BY id DESC",(gid,)))
     @bp.post("/guild/<gid>/keys")
     def create_key(gid):
         obj=manage(gid)
