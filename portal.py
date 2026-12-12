@@ -70,6 +70,8 @@ def install(app, connect, valid):
         db.executescript(ARMORY_SCHEMA)
         from armory_v2 import SCHEMA as ARMORY_V2_SCHEMA
         db.executescript(ARMORY_V2_SCHEMA)
+        from battlenet import SCHEMA as BNET_SCHEMA
+        db.executescript(BNET_SCHEMA)
         initialize_assets(db)
         db.executescript(DISCORD_SCHEMA)
         db.executescript(SECURITY_SCHEMA)
@@ -542,6 +544,8 @@ def install(app, connect, valid):
             write_owner(db,gid,"guild.approve",True)
             db.execute("UPDATE guilds SET approved=1,owner=? WHERE id=?",(u["id"],gid))
             db.execute("DELETE FROM personal_feeds WHERE guild_id=?",(gid,))
+            db.execute("DELETE FROM bnet_claims WHERE guild_id=?",(gid,))
+            db.execute("DELETE FROM bnet_rosters WHERE guild_id=?",(gid,))
             db.execute("DELETE FROM character_claims WHERE guild_id=?",(gid,))
             db.execute("DELETE FROM claim_requests WHERE guild_id=?",(gid,))
             db.execute("UPDATE guild_keys SET revoked=1 WHERE guild_id=?",(gid,))
@@ -714,7 +718,10 @@ def install(app, connect, valid):
         row=one("SELECT exported,payload FROM ginvite_rosters WHERE guild_id=?",(obj["id"],))
         calendar_row=one("SELECT exported,payload FROM snapshots WHERE realm=? COLLATE NOCASE AND guild=? COLLATE NOCASE",(obj["realm"],obj["name"]))
         native=json.loads(calendar_row["payload"]).get("guildMembers",[]) if calendar_row else []
-        if not row and not native:return None
+        from battlenet import refresh_roster, cached_roster
+        refresh_roster(connect,obj,app.testing)
+        with connect() as db:official=cached_roster(db,obj["id"])
+        if not row and not native and not official:return None
         characters=json.loads(row["payload"]) if row else []
         by_name={p["name"].casefold():p for p in characters}
         for member in native:
@@ -727,6 +734,14 @@ def install(app, connect, valid):
             p["classToken"]=member["classToken"]
             if not p.get("level") or calendar_row["exported"]>=(row["exported"] if row else 0):
                 p["level"]=member["level"]
+        for member in official:
+            key=member["name"].casefold()
+            p=by_name.get(key)
+            if p is None:
+                p=dict(name=member["name"],role="",specialization="",main="")
+                characters.append(p);by_name[key]=p
+            for k in ("level","classToken","rank"):
+                if member.get(k) is not None:p[k]=member[k]
         return dict(exportedAt=max(row["exported"] if row else 0,calendar_row["exported"] if native else 0),characters=characters,groups=group_characters(characters))
     def member_of(db,gid,uid):
         return bool(db.execute("""SELECT 1 FROM guilds g WHERE g.id=? AND g.approved=1 AND
@@ -738,6 +753,9 @@ def install(app, connect, valid):
         names={p["name"].casefold() for p in people}
         for p in json.loads(native[0]).get("guildMembers",[]) if native else []:
             if p["name"].casefold() not in names:people.append(p)
+        from battlenet import cached_roster
+        for member in cached_roster(db,obj["id"]):
+            if member["name"].casefold() not in names:people.append(member)
         return group_characters(people)
     def find_group(db,obj,key):
         for group in claim_groups(db,obj):
@@ -858,6 +876,7 @@ def install(app, connect, valid):
             if user["admin"] or obj["owner"]==user["id"]:
                 db.execute("DELETE FROM character_claims WHERE guild_id=? AND character_key=?",(gid,name))
             else:db.execute("DELETE FROM character_claims WHERE guild_id=? AND character_key=? AND user_id=?",(gid,name,user["id"]))
+            db.execute("DELETE FROM bnet_claims WHERE guild_id=? AND character_key=? AND NOT EXISTS(SELECT 1 FROM character_claims c WHERE c.guild_id=bnet_claims.guild_id AND c.character_key=bnet_claims.character_key)",(gid,name))
             audit(db,user["id"],"claim.release",gid)
         return redirect(url_for("portal.my_characters"))
     def personal_events(uid,mode,limit=5000):
@@ -892,13 +911,92 @@ def install(app, connect, valid):
                     result.append(dict(guild_id=gid,guild=obj["name"],id=e["id"],title=e["title"],start=start.strftime("%Y%m%dT%H%M%SZ"),display_start=local.strftime("%d.%m.%Y %H:%M")+" · "+obj["timezone"],stamp=stamp,people=matched))
         result.sort(key=lambda e:(e["start"],e["guild_id"],e["id"]))
         return result[:limit]
+    @bp.post("/guild/<gid>/blizzard-roster")
+    def blizzard_roster_settings(gid):
+        from battlenet import guild_slug
+        slug=guild_slug(request.form.get("slug","").strip().lower())
+        enabled="enabled" in request.form
+        if enabled and not slug:abort(400,"Gültigen Blizzard-Gildenslug eintragen.")
+        with connect() as db:
+            obj=write_owner(db,gid,"blizzard.roster.settings")
+            if not obj["approved"]:abort(403)
+            db.execute("INSERT INTO bnet_rosters(guild_id,slug,enabled) VALUES (?,?,?) ON CONFLICT(guild_id) DO UPDATE SET slug=excluded.slug,enabled=excluded.enabled,fetched=0,attempted=0,payload='[]'",(gid,slug,int(enabled)))
+        return redirect(url_for("portal.settings",gid=gid))
+    @bp.post("/account/battlenet/start")
+    def battlenet_start():
+        require_login()
+        from battlenet import configured,authorization_url
+        if not configured():abort(503)
+        region=request.form.get("region")
+        if region not in ("eu","us"):abort(400)
+        origin=app.config["PASSKEY_ORIGIN"]
+        if request.host_url.rstrip("/")!=origin:abort(400,"Battle.net benötigt die konfigurierte HTTPS-Adresse.")
+        rate("bnet:"+str(g.user["id"]),5,600)
+        state=secrets.token_urlsafe(32)
+        with connect() as db:
+            user=write_user(db)
+            db.execute("DELETE FROM bnet_state WHERE expires<=? OR user_id=?",(int(time.time()),user["id"]))
+            db.execute("INSERT INTO bnet_state VALUES (?,?,?,?,?)",(digest(session["sid"]),user["id"],digest(state),region,int(time.time())+600))
+        try:return redirect(authorization_url(origin,state))
+        except ValueError:abort(503)
+    @bp.get("/account/battlenet/callback")
+    def battlenet_callback():
+        require_login()
+        from battlenet import exchange,account_characters,revoke_verified,cached_roster
+        origin=app.config["PASSKEY_ORIGIN"]
+        if request.host_url.rstrip("/")!=origin:abort(400)
+        code=request.args.get("code","");state=request.args.get("state","")
+        if not 0<len(state)<=200 or not 0<len(code)<=4096:abort(400)
+        with connect() as db:
+            user=write_user(db)
+            uid=user["id"]
+            proof=db.execute("DELETE FROM bnet_state WHERE binding=? AND user_id=? RETURNING state,region,expires",(digest(session["sid"]),uid)).fetchone()
+        if not proof or proof[2]<=time.time() or not hmac.compare_digest(proof[0],digest(state)):abort(403)
+        region=proof[1]
+        try:people=account_characters(exchange(code,origin),region)
+        except (OSError,ValueError,TypeError,KeyError):
+            flash("Battle.net-Verknüpfung fehlgeschlagen. Keine Zuordnungen geändert.")
+            return redirect(url_for("portal.my_characters"))
+        with connect() as db:
+            user=write_user(db)
+            if user["id"]!=uid:abort(403)
+            for p in people:
+                existing=db.execute("SELECT user_id FROM bnet_characters WHERE region=? AND character_id=?",(region,p["id"])).fetchone()
+                if existing and existing[0]!=uid:abort(409,"Ein Charakter ist bereits mit einem anderen Guildwatch-Konto verknüpft.")
+            revoke_verified(db,uid,region)
+            db.executemany("INSERT INTO bnet_characters VALUES (?,?,?,?,?,?)",[(uid,region,p["id"],p["slug"],p["name"],int(time.time())) for p in people])
+            ids={p["id"]:p for p in people}
+            for obj in db.execute("SELECT * FROM guilds WHERE approved=1 AND realm LIKE ?",("Forever:"+region.upper()+":%",)).fetchall():
+                gid=obj["id"]
+                if not member_of(db,gid,uid):continue
+                for member in cached_roster(db,gid):
+                    match=ids.get(member["id"])
+                    if not match or match["slug"]!=member["slug"]:continue
+                    key=member["name"].casefold()
+                    old=db.execute("SELECT user_id FROM character_claims WHERE guild_id=? AND character_key=?",(gid,key)).fetchone()
+                    if old:continue
+                    db.execute("INSERT INTO character_claims VALUES (?,?,?,?)",(gid,key,uid,member["name"]))
+                    db.execute("INSERT INTO bnet_claims VALUES (?,?,?,?,?)",(gid,key,uid,region,member["id"]))
+            audit(db,uid,"bnet.verify")
+        flash("Battle.net-Charaktere verifiziert. Automatische Claims nur für bereits berechtigte Gilden mit bestätigtem Blizzard-Roster.")
+        return redirect(url_for("portal.my_characters"))
+    @bp.post("/account/battlenet/unlink")
+    def battlenet_unlink():
+        from battlenet import revoke_verified
+        with connect() as db:
+            user=write_user(db)
+            revoke_verified(db,user["id"])
+            db.execute("DELETE FROM bnet_state WHERE user_id=?",(user["id"],))
+            audit(db,user["id"],"bnet.unlink")
+        return redirect(url_for("portal.my_characters"))
     @bp.get("/my-characters")
     def my_characters():
         require_login()
         uid=g.user["id"]
         mode=request.args.get("mode","all")
         if mode not in ("all","accepted"):mode="all"
-        return render_template("portal.html",view="my-characters",my_events=personal_events(uid,mode,50),calendar_mode=mode,claims=owned_characters(uid),pending=rows("SELECT c.*,g.name AS guild_name FROM claim_requests c JOIN guilds g ON c.guild_id=g.id WHERE c.user_id=?",(uid,)),account_feeds=rows("SELECT digest,mode,created FROM account_calendars WHERE user_id=?",(uid,)))
+        from battlenet import configured
+        return render_template("portal.html",view="my-characters",bnet_enabled=configured(),bnet_characters=rows("SELECT region,name,verified FROM bnet_characters WHERE user_id=? ORDER BY region,name",(uid,)),my_events=personal_events(uid,mode,50),calendar_mode=mode,claims=owned_characters(uid),pending=rows("SELECT c.*,g.name AS guild_name FROM claim_requests c JOIN guilds g ON c.guild_id=g.id WHERE c.user_id=?",(uid,)),account_feeds=rows("SELECT digest,mode,created FROM account_calendars WHERE user_id=?",(uid,)))
     @bp.post("/my-characters/calendar")
     def account_calendar_create():
         mode=request.form.get("mode")
@@ -987,7 +1085,7 @@ def install(app, connect, valid):
             return redirect(url_for("portal.settings",gid=gid))
         from armory_v2 import SECTIONS
         av=one("SELECT public_sections FROM armory_visibility WHERE guild_id=?",(gid,))
-        return render_template("portal.html",view="settings",armory_flags=[(k,v,k in (json.loads(av["public_sections"]) if av else [])) for k,v in SECTIONS.items()],guild=obj,data=snapshot(obj,True),roster_visible=roster_visible(obj),recipes_visible=recipes_visible(obj),raid_roles_visible=raid_roles_visible(obj),discord_config=one("SELECT * FROM discord_config WHERE guild_id=?",(gid,)),module_flags=[(key,label[0],module_visible(obj,key)) for key,label in MODULES.items()],keys=rows("SELECT id,kind,label,created,used,revoked FROM guild_keys WHERE guild_id=? ORDER BY id DESC",(gid,)))
+        return render_template("portal.html",view="settings",bnet_roster=one("SELECT slug,enabled,fetched FROM bnet_rosters WHERE guild_id=?",(gid,)),armory_flags=[(k,v,k in (json.loads(av["public_sections"]) if av else [])) for k,v in SECTIONS.items()],guild=obj,data=snapshot(obj,True),roster_visible=roster_visible(obj),recipes_visible=recipes_visible(obj),raid_roles_visible=raid_roles_visible(obj),discord_config=one("SELECT * FROM discord_config WHERE guild_id=?",(gid,)),module_flags=[(key,label[0],module_visible(obj,key)) for key,label in MODULES.items()],keys=rows("SELECT id,kind,label,created,used,revoked FROM guild_keys WHERE guild_id=? ORDER BY id DESC",(gid,)))
     @bp.post("/guild/<gid>/keys")
     def create_key(gid):
         obj=manage(gid)

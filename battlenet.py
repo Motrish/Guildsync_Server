@@ -1,0 +1,107 @@
+"""Battle.net OAuth proof and opt-in guild roster import. Never store OAuth tokens."""
+import os, re, json, time, base64
+from urllib.parse import urlencode, quote, urlsplit
+from urllib.request import Request
+from armory import credentials, read_json, character_slug, log
+from armory_v2 import obj, arr, label
+
+SCHEMA="""
+CREATE TABLE IF NOT EXISTS bnet_state(binding TEXT PRIMARY KEY,user_id INTEGER NOT NULL REFERENCES users(id),state TEXT NOT NULL,region TEXT NOT NULL,expires INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS bnet_characters(user_id INTEGER NOT NULL REFERENCES users(id),region TEXT NOT NULL,character_id INTEGER NOT NULL,slug TEXT NOT NULL,name TEXT NOT NULL,verified INTEGER NOT NULL,PRIMARY KEY(user_id,region,character_id),UNIQUE(region,character_id));
+CREATE TABLE IF NOT EXISTS bnet_claims(guild_id TEXT NOT NULL,character_key TEXT NOT NULL,user_id INTEGER NOT NULL,region TEXT NOT NULL,character_id INTEGER NOT NULL,PRIMARY KEY(guild_id,character_key));
+CREATE TABLE IF NOT EXISTS bnet_rosters(guild_id TEXT PRIMARY KEY REFERENCES guilds(id),slug TEXT NOT NULL,enabled INTEGER NOT NULL DEFAULT 0,fetched INTEGER NOT NULL DEFAULT 0,attempted INTEGER NOT NULL DEFAULT 0,payload TEXT NOT NULL DEFAULT '[]');
+"""
+CLASSES={1:"WARRIOR",2:"PALADIN",3:"HUNTER",4:"ROGUE",5:"PRIEST",7:"SHAMAN",8:"MAGE",9:"WARLOCK",11:"DRUID"}
+def configured():
+    return bool(os.getenv("BLIZZARD_CLIENT_ID") and os.getenv("BLIZZARD_CLIENT_SECRET"))
+def redirect_uri(origin):
+    try:p=urlsplit(origin)
+    except ValueError:raise ValueError("Invalid origin")
+    if p.scheme!="https" or not p.hostname or p.username or p.password or p.path or p.query or p.fragment:raise ValueError("Invalid origin")
+    return origin+"/account/battlenet/callback"
+def authorization_url(origin,state):
+    return "https://oauth.battle.net/authorize?"+urlencode(dict(client_id=os.environ["BLIZZARD_CLIENT_ID"],response_type="code",scope="wow.profile",redirect_uri=redirect_uri(origin),state=state))
+def exchange(code,origin):
+    basic=base64.b64encode((os.environ["BLIZZARD_CLIENT_ID"]+":"+os.environ["BLIZZARD_CLIENT_SECRET"]).encode()).decode("ascii")
+    data=urlencode(dict(grant_type="authorization_code",code=code,redirect_uri=redirect_uri(origin))).encode()
+    response=read_json(Request("https://oauth.battle.net/token",data=data,headers={"Authorization":"Basic "+basic,"Content-Type":"application/x-www-form-urlencoded","Accept":"application/json"}))
+    token=response.get("access_token")
+    if not isinstance(token,str) or not 1<=len(token)<=8192 or "\r" in token or "\n" in token:raise ValueError("Invalid token")
+    return token
+def clean_character(c):
+    c=obj(c);cid=c.get("id")
+    name=c.get("name");surname=c.get("surname")
+    if not isinstance(name,str) or not name.strip() or len(name)>100 or type(cid) is not int or not 0<cid<2**63:return None
+    if isinstance(surname,str) and surname.strip() and not name.casefold().endswith(" "+surname.casefold()):name+=" "+surname
+    slug=character_slug(name)
+    if not slug or ("slug" in c and c["slug"]!=slug):return None
+    return dict(id=cid,name=name,slug=slug)
+def clean_account(data):
+    if not isinstance(data.get("wow_accounts"),list):raise ValueError("Unexpected account schema")
+    result={}
+    for account in arr(data["wow_accounts"],100):
+        if not isinstance(obj(account).get("characters"),list):raise ValueError("Unexpected character list")
+        for character in arr(account["characters"],1000):
+            c=clean_character(character)
+            if c:result[c["id"]]=c
+    if len(result)>200:raise ValueError("Too many characters")
+    return list(result.values())
+def account_characters(token,region):
+    if region not in ("eu","us"):raise ValueError("Invalid region")
+    url=f"https://{region}.api.blizzard.com/profile/user/wow?"+urlencode({"namespace":"profile-forever-"+region,"locale":"en_US"})
+    return clean_account(read_json(Request(url,headers={"Authorization":"Bearer "+token,"Accept":"application/json"})))
+def guild_slug(value):
+    return value if isinstance(value,str) and 1<=len(value)<=150 and all(ch.isalpha() or ch.isdigit() or ch=="-" for ch in value) else ""
+def normalized(value):
+    return re.sub(r"[^a-z]","",label(value).lower())
+def ruleset(value):
+    return {"normal":"PvE","pve":"PvE","pvp":"PvP","rp":"RP-PvE","roleplaying":"RP-PvE","rppve":"RP-PvE","rppvp":"RP-PvP","roleplaypvp":"RP-PvP","roleplayingpvp":"RP-PvP","hardcore":"Hardcore"}.get(normalized(value))
+def clean_roster(data,guild):
+    parts=guild["realm"].split(":")
+    if len(parts)!=4 or parts[1] not in ("EU","US"):raise ValueError("Unknown realm")
+    meta=obj(data.get("guild"))
+    if label(meta.get("name")).casefold()!=guild["name"].casefold() or ruleset(meta.get("ruleset"))!=parts[2] or normalized(meta.get("faction"))!=parts[3].lower():raise ValueError("Guild identity mismatch")
+    members=data.get("members")
+    if not isinstance(members,list) or not members or len(members)>5000:raise ValueError("Invalid guild roster")
+    result=[];seen=set()
+    for entry in members:
+        entry=obj(entry);c=obj(entry.get("character"));person=clean_character(c)
+        if not person or person["id"] in seen:raise ValueError("Invalid member identity")
+        seen.add(person["id"])
+        lv=c.get("level");cl=obj(c.get("playable_class") or c.get("character_class")).get("id");rank=entry.get("rank")
+        person.update(level=lv if type(lv) is int and 1<=lv<=100 else 0,classToken=CLASSES.get(cl,"") if type(cl) is int else "",rank=rank if type(rank) is int and 0<=rank<=100 else None)
+        result.append(person)
+    return result
+def refresh_roster(connect,guild,testing=False):
+    if testing or not configured():return
+    gid=guild["id"];now=int(time.time())
+    with connect() as db:
+        db.execute("BEGIN IMMEDIATE")
+        row=db.execute("SELECT slug,enabled,fetched,attempted FROM bnet_rosters WHERE guild_id=?",(gid,)).fetchone()
+        if not row or not row[1] or now-row[2]<21600 or now-row[3]<900:return
+        slug=guild_slug(row[0])
+        if not slug:return
+        db.execute("UPDATE bnet_rosters SET attempted=? WHERE guild_id=?",(now,gid))
+    try:
+        region=guild["realm"].split(":")[1].lower()
+        if region not in ("eu","us"):return
+        token=credentials()
+        if not token:return
+        url=f"https://{region}.api.blizzard.com/data/wow/guild/{quote(slug,safe='')}/roster?"+urlencode({"namespace":"profile-forever-"+region,"locale":"en_US"})
+        people=clean_roster(read_json(Request(url,headers={"Authorization":"Bearer "+token,"Accept":"application/json"})),guild)
+        with connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            current=db.execute("SELECT realm,name,approved FROM guilds WHERE id=?",(gid,)).fetchone()
+            if not current or current[0]!=guild["realm"] or current[1]!=guild["name"] or not current[2]:return
+            db.execute("UPDATE bnet_rosters SET fetched=?,payload=? WHERE guild_id=? AND slug=? AND enabled=1",(now,json.dumps(people,ensure_ascii=False),gid,slug))
+    except (OSError,ValueError,TypeError,KeyError,IndexError) as exc:log.warning("Blizzard roster refresh failed (%s)",type(exc).__name__)
+def cached_roster(db,gid):
+    row=db.execute("SELECT fetched,payload FROM bnet_rosters WHERE guild_id=? AND enabled=1",(gid,)).fetchone()
+    return json.loads(row[1]) if row and row[0]>time.time()-7*86400 else []
+def revoke_verified(db,uid,region=None):
+    where="user_id=?"+(" AND region=?" if region else "")
+    args=(uid,region) if region else (uid,)
+    for gid,key in db.execute("SELECT guild_id,character_key FROM bnet_claims WHERE "+where,args).fetchall():
+        db.execute("DELETE FROM character_claims WHERE guild_id=? AND character_key=? AND user_id=?",(gid,key,uid))
+    db.execute("DELETE FROM bnet_claims WHERE "+where,args)
+    db.execute("DELETE FROM bnet_characters WHERE "+where,args)
