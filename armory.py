@@ -75,7 +75,38 @@ def clean_equipment(data,slug):
         label=slot.get("name") or slot.get("type") or "–"
         q=quality.get("type")
         n=level.get("value")
-        result.append(dict(id=item["id"],name=name,slot=str(label)[:60],quality=qualities.get(q,1) if isinstance(q,str) else 1,level=n if type(n) is int and 0<n<10000 else 0))
+        lines=[]
+        def add(text):
+            if isinstance(text,str) and text and len(lines)<60:lines.append(text[:500])
+        for k in ("binding","inventory_type","item_subclass"):
+            if isinstance(v.get(k),dict):add(v[k].get("name"))
+        for k in ("armor","weapon","shield_block","durability","transmog"):
+            d=v.get(k)
+            if isinstance(d,dict):
+                add(d.get("display_string"))
+                if isinstance(d.get("display"),dict):add(d["display"].get("display_string"))
+                for key in ("damage","attack_speed","dps"):
+                    if isinstance(d.get(key),dict):add(d[key].get("display_string"))
+        for s in v.get("stats",[])[:40] if isinstance(v.get("stats"),list) else []:
+            if isinstance(s,dict) and isinstance(s.get("display"),dict):add(s["display"].get("display_string"))
+        for s in v.get("enchantments",[])[:20] if isinstance(v.get("enchantments"),list) else []:
+            if isinstance(s,dict):add(s.get("display_string") or s.get("name"))
+        for s in v.get("spells",[])[:20] if isinstance(v.get("spells"),list) else []:
+            if isinstance(s,dict):add(s.get("description"))
+        sets=[v["set"]] if isinstance(v.get("set"),dict) else []
+        if not sets:
+            for s in data.get("equipped_item_sets",[])[:20] if isinstance(data.get("equipped_item_sets"),list) else []:
+                if not isinstance(s,dict) or not isinstance(s.get("items"),list):continue
+                if any(isinstance(i,dict) and isinstance(i.get("item"),dict) and i["item"].get("id")==item["id"] for i in s["items"][:40]):sets.append(s)
+        for s in sets:
+            add(s.get("display_string"))
+            if isinstance(s.get("item_set"),dict):add(s["item_set"].get("name"))
+            for effect in s.get("effects",[])[:20] if isinstance(s.get("effects"),list) else []:
+                if isinstance(effect,dict):
+                    status="Aktiv: " if effect.get("is_active") is True else "Inaktiv: " if effect.get("is_active") is False else ""
+                    desc=effect.get("display_string")
+                    if isinstance(desc,str):add(status+desc)
+        result.append(dict(id=item["id"],name=name,slot=str(label)[:60],slotType=str(slot.get("type",""))[:40],quality=qualities.get(q,1) if isinstance(q,str) else 1,level=n if type(n) is int and 0<n<10000 else 0,tooltip=lines))
     return result
 def equipment(connect,realm,name,class_token="",testing=False):
     parts=realm.split(":")
@@ -92,12 +123,12 @@ def equipment(connect,realm,name,class_token="",testing=False):
             row=db.execute("SELECT fetched,payload FROM armory_cache WHERE region=? AND slug=?",(region,slug)).fetchone()
             if not row:return None
             return row[0],json.loads(row[1])
-    if not os.environ.get("BLIZZARD_CLIENT_ID") or not os.environ.get("BLIZZARD_CLIENT_SECRET") or testing:
+    old=cached()
+    if not testing and (not os.environ.get("BLIZZARD_CLIENT_ID") or not os.environ.get("BLIZZARD_CLIENT_SECRET")):
         if not testing:log.warning("Armory skipped: Blizzard client credentials missing")
         result["message"]="Blizzard-API noch nicht eingerichtet."
         return result
-    old=cached()
-    if not old or now-old[0]>21600:
+    if not testing and (not old or now-old[0]>21600 or any("tooltip" not in i for i in old[1])):
         if _lock.acquire(blocking=False):
             try:
                 allowed=False
@@ -108,8 +139,8 @@ def equipment(connect,realm,name,class_token="",testing=False):
                     key="armory-budget:"+str(minute)
                     count=db.execute("SELECT value FROM portal_config WHERE name=?",(key,)).fetchone()
                     recent=db.execute("SELECT attempted FROM armory_attempt WHERE region=? AND slug=?",(region,slug)).fetchone()
-                    existing=db.execute("SELECT fetched FROM armory_cache WHERE region=? AND slug=?",(region,slug)).fetchone()
-                    if (not count or int(count[0])<12) and (not recent or now-recent[0]>=900) and (not existing or now-existing[0]>21600):
+                    existing=db.execute("SELECT fetched,payload FROM armory_cache WHERE region=? AND slug=?",(region,slug)).fetchone()
+                    if (not count or int(count[0])<12) and (not recent or now-recent[0]>=900) and (not existing or now-existing[0]>21600 or any("tooltip" not in i for i in json.loads(existing[1]))):
                         allowed=True
                         db.execute("DELETE FROM portal_config WHERE name LIKE 'armory-budget:%' AND name<>?",(key,))
                         db.execute("INSERT INTO portal_config VALUES (?, '1') ON CONFLICT(name) DO UPDATE SET value=CAST(value AS INTEGER)+1",(key,))
