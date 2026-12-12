@@ -507,7 +507,7 @@ def install(app, connect, valid):
         uid=g.user["id"]
         configured=bool(one("SELECT 1 FROM admin_mfa WHERE user_id=?",(uid,)))
         pending=one("SELECT secret FROM totp_enrollment WHERE binding=? AND user_id=? AND expires>?",(digest(session["sid"]),uid,int(time.time()))) if not configured else None
-        return render_template("portal.html",view="account",totp_enabled=configured,totp_pending=pending["secret"] if pending else "",passkeys=rows("SELECT credential_id,label,rp_id,created,last_used FROM passkeys WHERE user_id=? ORDER BY created",(uid,)),feeds=rows("SELECT p.digest,p.character,g.name FROM personal_feeds p JOIN guilds g ON p.guild_id=g.id WHERE p.user_id=?",(g.user["id"],)))
+        return render_template("portal.html",view="account",totp_enabled=configured,totp_pending=pending["secret"] if pending else "",passkeys=rows("SELECT credential_id,label,rp_id,created,last_used FROM passkeys WHERE user_id=? ORDER BY created",(uid,)),feeds=rows("SELECT p.digest,p.character,p.guild_id,g.name FROM personal_feeds p JOIN guilds g ON p.guild_id=g.id WHERE p.user_id=?",(g.user["id"],)))
     @bp.post("/logout")
     def logout():
         with connect() as db:
@@ -780,17 +780,22 @@ def install(app, connect, valid):
         return None
     def profile_href(obj,name):
         if not obj or not isinstance(name,str) or len(name)>200:return ""
-        if not can_view(obj) or not (owner(obj) or roster_visible(obj)):return ""
         cache=getattr(g,"profile_names",None)
         if cache is None:cache={};g.profile_names=cache
         gid=obj["id"]
         if gid not in cache:
-            roster=ginvite_roster(obj)
+            roster=ginvite_roster(obj) if can_view(obj) and (owner(obj) or roster_visible(obj)) else None
             cache[gid]={p["name"].casefold():p["name"] for p in roster["characters"]} if roster else {}
         canonical=cache[gid].get(name.casefold())
         return url_for("portal.character_page",gid=gid,name=canonical) if canonical else ""
+    def profile_href_id(gid,name):
+        if not gid:return ""
+        objs=getattr(g,"profile_guilds",None)
+        if objs is None:objs={};g.profile_guilds=objs
+        if gid not in objs:objs[gid]=one("SELECT * FROM guilds WHERE id=?",(gid,))
+        return profile_href(objs[gid],name)
     @app.context_processor
-    def profile_links():return dict(profile_href=profile_href)
+    def profile_links():return dict(profile_href=profile_href,profile_href_id=profile_href_id)
     def owned_characters(uid):
         with connect() as db:
             db.row_factory=sqlite3.Row
@@ -830,7 +835,7 @@ def install(app, connect, valid):
         from armory_v2 import SECTIONS, section_data, history, attach_layouts, record_stats, stat_history, equipment_layout
         visibility=one("SELECT public_sections FROM armory_visibility WHERE guild_id=?",(gid,))
         own=bool(claimed and g.user and claimed["user_id"]==g.user["id"] and can_claim)
-        permitted=set(SECTIONS)|{"gear"} if privileged or own else set(json.loads(visibility["public_sections"])) if visibility else {"gear"}
+        permitted=set(SECTIONS)|{"gear"} if privileged or own else set(json.loads(visibility["public_sections"])) if visibility else {"gear","character-media"}
         if not (privileged or own or recipes_visible(obj)):permitted.discard("professions")
         # Completed quest data is controlled by the same quest visibility setting.
         if "quests" in permitted:permitted.add("quests/completed")
@@ -842,7 +847,7 @@ def install(app, connect, valid):
         if privileged or own:tabs.append(("history","Verlauf"))
         if tab not in dict(tabs):abort(404)
         gear=equipment(connect,obj["realm"],person["name"],person.get("classToken",""),testing=app.testing) if tab in ("gear","history") and "gear" in permitted else dict(items=[],url="",message="Ausrüstung nicht freigegeben.",stamp=0)
-        media=section_data(connect,obj["realm"],person["name"],"character-media",app.testing) if tab=="gear" and ("character-media" in permitted or "gear" in permitted) else None
+        media=section_data(connect,obj["realm"],person["name"],"character-media",app.testing) if tab=="gear" and "character-media" in permitted else None
         detail=section_data(connect,obj["realm"],person["name"],tab,app.testing) if tab in SECTIONS and (tab!="professions" or privileged or own or (visibility and "professions" in json.loads(visibility["public_sections"]))) else None
         from armory_ui import filter_stats, reputation_groups, merge_professions, grouped_quests
         d=detail["data"] if detail else {}
@@ -1138,7 +1143,7 @@ def install(app, connect, valid):
             return redirect(url_for("portal.settings",gid=gid))
         from armory_v2 import SECTIONS
         av=one("SELECT public_sections FROM armory_visibility WHERE guild_id=?",(gid,))
-        return render_template("portal.html",view="settings",bnet_roster=one("SELECT slug,enabled,fetched FROM bnet_rosters WHERE guild_id=?",(gid,)),armory_flags=[(k,v,k in (json.loads(av["public_sections"]) if av else ["gear"])) for k,v in {"gear":"Ausrüstung",**SECTIONS}.items() if k!="quests/completed"],guild=obj,data=snapshot(obj,True),roster_visible=roster_visible(obj),recipes_visible=recipes_visible(obj),raid_roles_visible=raid_roles_visible(obj),discord_config=one("SELECT * FROM discord_config WHERE guild_id=?",(gid,)),module_flags=[(key,label[0],module_visible(obj,key)) for key,label in MODULES.items()],keys=rows("SELECT id,kind,label,created,used,revoked FROM guild_keys WHERE guild_id=? ORDER BY id DESC",(gid,)))
+        return render_template("portal.html",view="settings",bnet_roster=one("SELECT slug,enabled,fetched FROM bnet_rosters WHERE guild_id=?",(gid,)),armory_flags=[(k,v,k in (json.loads(av["public_sections"]) if av else ["gear","character-media"])) for k,v in {"gear":"Ausrüstung",**SECTIONS}.items() if k!="quests/completed"],guild=obj,data=snapshot(obj,True),roster_visible=roster_visible(obj),recipes_visible=recipes_visible(obj),raid_roles_visible=raid_roles_visible(obj),discord_config=one("SELECT * FROM discord_config WHERE guild_id=?",(gid,)),module_flags=[(key,label[0],module_visible(obj,key)) for key,label in MODULES.items()],keys=rows("SELECT id,kind,label,created,used,revoked FROM guild_keys WHERE guild_id=? ORDER BY id DESC",(gid,)))
     @bp.post("/guild/<gid>/keys")
     def create_key(gid):
         obj=manage(gid)

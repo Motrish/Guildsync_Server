@@ -123,7 +123,6 @@ def clean(section,data,slug,region):
             d=obj(v);stats=obj(d.get("match_statistics"));name=label(d.get("pvp_map")) or label(d.get("map"))
             if name:maps.append(dict(name=name,value=stat_value(stats),stats=[dict(name=caption,value=stats[k]) for k,caption in (("played","Gespielt"),("won","Gewonnen"),("lost","Verloren"),("draw","Unentschieden")) if number(stats.get(k)) is not None]))
         return dict(rows=rows,rank=rank_id if type(rank_id) is int and 1<=rank_id<=14 else 0,rank_name=label(rank.get("title")) or label(rank),maps=maps)
-        return {"rows":[dict(name="Ehrenhafte Siege",value=stat_value(data.get("honorable_kills"))),dict(name="PvP-Rang",value=label(data.get("pvp_rank")) or label(obj(data.get("pvp_rank")).get("title")) or stat_value(data.get("pvp_rank")) or (str(obj(data.get("pvp_rank"))["rank"]) if number(obj(data.get("pvp_rank")).get("rank")) is not None else ""))],"maps":[dict(name=label(obj(v).get("pvp_map")),value=stat_value(obj(v).get("match_statistics"))) for v in arr(data.get("pvp_map_statistics"),100)]}
     raise ValueError("Unknown section")
 def section_data(connect,realm,name,section,testing=False):
     key=identity(realm,name)
@@ -197,6 +196,8 @@ def static_data(connect,region,key,path,parser,testing,budget_prefix="armory-bud
         db.execute("DELETE FROM portal_config WHERE name LIKE ? AND name<>?",(budget_prefix+":%",budget))
         db.execute("INSERT INTO portal_config VALUES (?, '1') ON CONFLICT(name) DO UPDATE SET value=CAST(value AS INTEGER)+1",(budget,))
         db.execute("INSERT INTO armory_section_attempt VALUES (?,'@static',?,?) ON CONFLICT(region,slug,section) DO UPDATE SET attempted=excluded.attempted",(region,key,now))
+        db.execute("DELETE FROM armory_section_attempt WHERE attempted<?",(now-7*86400,))
+        db.execute("DELETE FROM armory_section_attempt WHERE rowid IN (SELECT rowid FROM armory_section_attempt ORDER BY attempted DESC LIMIT -1 OFFSET 30000)")
     try:
         token=credentials()
         data=parser(read_json(Request(f"https://{region}.api.blizzard.com"+path+"?"+urlencode({"namespace":"static-forever-"+region,"locale":"de_DE" if region=="eu" else "en_US"}),headers={"Authorization":"Bearer "+token,"Accept":"application/json"})))

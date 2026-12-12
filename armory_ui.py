@@ -64,14 +64,14 @@ def reputation_groups(rows):
     groups={}
     for r in rows or []:
         gid=r.get("id")
-        group=next((k for k,ids in REPUTATION_GROUPS.items() if gid in ids),"Weitere Fraktionen")
+        group=next((k for k,ids in REPUTATION_GROUPS.items() if type(gid) is int and gid in ids),"Weitere Fraktionen")
         # Old cache rows lacked faction IDs; recognize only explicit known labels.
         if group=="Weitere Fraktionen":
             name=str(r.get("name","")).casefold()
             group=next((k for k,terms in {
                 "Hauptstädte – Allianz":("stormwind","sturmwind","ironforge","eisenschmiede","darnassus","gnomeregan","exodar"),
                 "Hauptstädte – Horde":("orgrimmar","thunder bluff","donnerfels","undercity","unterstadt","darkspear","dunkelspeer","silvermoon","silbermond"),
-                "Dampfdruckkartell (Steamwheedle)":("booty bay","beutebucht","ratchet","ratschet","gadgetzan","everlook","ewige warte","winterspring"),
+                "Dampfdruckkartell (Steamwheedle)":("booty bay","beutebucht","ratchet","ratschet","gadgetzan","everlook","ewige warte"),
             }.items() if name in terms),group)
         groups.setdefault(group,[]).append(r)
     return [(g,sorted(groups[g],key=lambda r:r["name"].casefold())) for g in (*REPUTATION_GROUPS,"Weitere Fraktionen") if g in groups]
@@ -177,7 +177,7 @@ def clean_icon(data):
         if obj(asset).get("key") in ("icon","icon-56","icon-raw"):
             value=icon_url(asset.get("value"))
             if value:return {"url":value}
-    return {"url":""}
+    raise ValueError("No valid media URL")
 def clean_quest_detail(data):
     # Only game-data text; never HTML or links supplied by an upstream.
     lines=[]
@@ -189,7 +189,12 @@ def clean_quest_detail(data):
                 s=label(obj(v).get("description")) or label(v)
                 if s:lines.append(s)
     return {"name":label(data.get("title")) or label(data.get("name")),"lines":lines[:24],"zone":label(data.get("category"))}
+TALENT_BACKGROUNDS={71:161,72:164,73:163,65:382,66:383,70:381,253:361,254:363,255:362,259:182,260:181,261:183,256:201,257:202,258:203,262:261,263:263,264:262,62:81,63:41,64:61,265:302,266:303,267:301,102:283,103:281,104:281,105:282}
+def talent_background(spec):
+    n=TALENT_BACKGROUNDS.get(spec) if type(spec) is int else None
+    return f"https://wow.zamimg.com/images/wow/talents/backgrounds/classic/{n}.jpg" if n else ""
 def install_ui_assets(app,connect):
+    app.add_template_filter(talent_background,"talent_background")
     def signature(region,kind,id):
         secret=app.secret_key.encode() if isinstance(app.secret_key,str) else app.secret_key
         return hmac.new(secret,f"armory-asset-v1:{region}:{kind}:{id}".encode(),hashlib.sha256).hexdigest()
