@@ -10,6 +10,8 @@ SCHEMA="""
 CREATE TABLE IF NOT EXISTS armory_visibility(guild_id TEXT PRIMARY KEY REFERENCES guilds(id),public_sections TEXT NOT NULL DEFAULT '[]');
 CREATE TABLE IF NOT EXISTS armory_sections(region TEXT,slug TEXT,section TEXT,fetched INTEGER NOT NULL,payload TEXT NOT NULL,PRIMARY KEY(region,slug,section));
 CREATE TABLE IF NOT EXISTS armory_section_attempt(region TEXT,slug TEXT,section TEXT,attempted INTEGER NOT NULL,PRIMARY KEY(region,slug,section));
+CREATE TABLE IF NOT EXISTS armory_static(region TEXT,key TEXT,fetched INTEGER NOT NULL,payload TEXT NOT NULL,PRIMARY KEY(region,key));
+CREATE TABLE IF NOT EXISTS armory_stat_history(region TEXT,slug TEXT,day INTEGER,payload TEXT NOT NULL,PRIMARY KEY(region,slug,day));
 CREATE TABLE IF NOT EXISTS armory_history(region TEXT,slug TEXT,day INTEGER,payload TEXT NOT NULL,PRIMARY KEY(region,slug,day));
 """
 def identity(realm,name):
@@ -76,8 +78,8 @@ def clean(section,data,slug,region):
                     name=label(talent) or label(spell.get("spell")) or label(a.get("name"))
                     tid=talent.get("id")
                     if not name and type(tid) is int:name="#"+str(tid)
-                    if name:talents.append(dict(name=name,rank=number(a.get("rank",a.get("talent_rank"))),row=number(a.get("row")),column=number(a.get("column"))))
-                trees.append(dict(name=label(tr.get("specialization")) or label(tr.get("talent_tree")) or label(tr.get("name")) or "Talentgruppe",points=number(tr.get("spent_points",tr.get("points_spent"))),talents=talents))
+                    if name:talents.append(dict(id=tid if type(tid) is int else 0,name=name,description=label(spell.get("description")),rank=number(a.get("rank",a.get("talent_rank"))),row=number(a.get("row")),column=number(a.get("column"))))
+                trees.append(dict(spec_id=obj(tr.get("specialization")).get("id"),name=label(tr.get("specialization_name")) or label(tr.get("specialization")) or label(tr.get("talent_tree")) or label(tr.get("name")) or "Talentgruppe",points=number(tr.get("spent_points",tr.get("points_spent"))),talents=talents))
             groups.append(dict(active=d.get("is_active") is True,name=label(d.get("name")) or "Skillung "+str(len(groups)+1),trees=trees))
         return {"groups":groups}
     if section=="professions":
@@ -88,12 +90,12 @@ def clean(section,data,slug,region):
             tiers=arr(d.get("tiers"),30) or [d]
             for t in tiers:
                 t=obj(t);recipes=names(t.get("known_recipes") or t.get("recipes"))
-                result.append(dict(name=name,tier=label(t.get("tier")),skill=number(t.get("skill_points",t.get("skill"))),maximum=number(t.get("max_skill_points",t.get("max_skill"))),recipes=recipes))
+                result.append(dict(id=p.get("id") if type(p.get("id")) is int else 0,name=name,tier=label(t.get("tier")),skill=number(t.get("skill_points",t.get("skill"))),maximum=number(t.get("max_skill_points",t.get("max_skill"))),recipes=recipes))
         return {"professions":result}
     if section=="quests":
         return {"active":names(data.get("in_progress")),"completed":names(data.get("completed")),"active_count":len(arr(data.get("in_progress"))),"completed_count":len(arr(data.get("completed")))}
     if section=="achievements":
-        return {"total":number(data.get("total_quantity")),"points":number(data.get("total_points")),"names":names(data.get("achievements"))}
+        return {"total":number(data.get("total_quantity")),"points":number(data.get("total_points")),"names":names([v for v in arr(data.get("achievements")) if obj(v).get("completed_timestamp")])}
     if section.startswith("collections/"):
         key=section.split("/")[1];values=arr(data.get(key))
         return {"total":len(values),"names":names(values)}
@@ -153,3 +155,101 @@ def history(connect,realm,name,gear):
         changes=[i for i in current if prev is None or prev.get(i["slot"])!=i["id"]]
         result.append(dict(stamp=day*86400,changes=changes,initial=prev is None))
     return result
+
+def static_data(connect,region,key,path,parser,testing):
+    now=int(time.time())
+    with connect() as db:
+        row=db.execute("SELECT fetched,payload FROM armory_static WHERE region=? AND key=?",(region,key)).fetchone()
+        if row and now-row[0]<86400:return json.loads(row[1])
+    if testing or not os.getenv("BLIZZARD_CLIENT_ID") or not os.getenv("BLIZZARD_CLIENT_SECRET"):return json.loads(row[1]) if row else None
+    with connect() as db:
+        db.execute("BEGIN IMMEDIATE")
+        budget="armory-budget:"+str(now//60)
+        count=db.execute("SELECT value FROM portal_config WHERE name=?",(budget,)).fetchone()
+        attempt=db.execute("SELECT attempted FROM armory_section_attempt WHERE region=? AND slug='@static' AND section=?",(region,key)).fetchone()
+        if (count and int(count[0])>=12) or (attempt and now-attempt[0]<900):return json.loads(row[1]) if row else None
+        db.execute("DELETE FROM portal_config WHERE name LIKE 'armory-budget:%' AND name<>?",(budget,))
+        db.execute("INSERT INTO portal_config VALUES (?, '1') ON CONFLICT(name) DO UPDATE SET value=CAST(value AS INTEGER)+1",(budget,))
+        db.execute("INSERT INTO armory_section_attempt VALUES (?,'@static',?,?) ON CONFLICT(region,slug,section) DO UPDATE SET attempted=excluded.attempted",(region,key,now))
+    try:
+        token=credentials()
+        data=parser(read_json(Request(f"https://{region}.api.blizzard.com"+path+"?"+urlencode({"namespace":"static-forever-"+region,"locale":"de_DE" if region=="eu" else "en_US"}),headers={"Authorization":"Bearer "+token,"Accept":"application/json"})))
+        if not data:raise ValueError("Empty static data")
+        payload=json.dumps(data,ensure_ascii=False,allow_nan=False)
+        if len(payload.encode())>256*1024:raise ValueError("Static data too large")
+        with connect() as db:
+            db.execute("INSERT INTO armory_static VALUES (?,?,?,?) ON CONFLICT(region,key) DO UPDATE SET fetched=excluded.fetched,payload=excluded.payload",(region,key,now,payload))
+            db.execute("DELETE FROM armory_static WHERE fetched<?",(now-7*86400,))
+        return data
+    except (OSError,ValueError,TypeError,KeyError,OverflowError) as exc:log.warning("Armory talent layout unavailable (%s)",type(exc).__name__)
+    return json.loads(row[1]) if row and now-row[0]<7*86400 else None
+def tree_index(raw):
+    out={}
+    for v in arr(raw.get("spec_talent_trees"),100):
+        href=obj(obj(v).get("key")).get("href","")
+        # Extract numeric IDs only; never request a supplied URL.
+        match=re.search(r"/talent-tree/([0-9]{1,8})/playable-specialization/([0-9]{1,8})(?:[?]|$)",href) if isinstance(href,str) else None
+        if match:out[match[2]]=int(match[1])
+    return out
+def tree_nodes(raw):
+    out=[]
+    for v in arr(raw.get("spec_talent_nodes"),200):
+        d=obj(v);ranks=arr(d.get("ranks"),20)
+        if not ranks:continue
+        tip=obj(obj(ranks[0]).get("tooltip"));talent=obj(tip.get("talent"));spell=obj(tip.get("spell_tooltip"))
+        tid=talent.get("id");row=d.get("display_row");col=d.get("display_col")
+        if type(tid) is not int or type(row) is not int or type(col) is not int or not 1<=row<=20 or not 1<=col<=8:continue
+        name=label(talent) or label(spell.get("spell"))
+        if name:out.append(dict(id=tid,row=row,column=col,name=name,max_rank=len(ranks),description=label(spell.get("description"))))
+    return out
+def attach_layouts(connect,realm,name,detail,testing):
+    key=identity(realm,name)
+    if not key or not detail:return
+    region=key[0]
+    index=static_data(connect,region,"tree-index","/data/wow/talent-tree/index",tree_index,testing)
+    if not index:return
+    loaded={}
+    for group in detail["data"].get("groups",[]):
+        for tree in group["trees"]:
+            spec=tree.get("spec_id")
+            if type(spec) is not int or str(spec) not in index:continue
+            if spec not in loaded:
+                tid=index[str(spec)]
+                loaded[spec]=static_data(connect,region,"tree-"+str(spec),f"/data/wow/talent-tree/{tid}/playable-specialization/{spec}",tree_nodes,testing)
+            nodes=loaded[spec]
+            if not nodes:continue
+            chosen={t.get("id"):t for t in tree["talents"] if t.get("id")}
+            tree["nodes"]=[dict(n,rank=chosen.get(n["id"],{}).get("rank") or 0) for n in nodes]
+            tree["columns"]=max(n["column"] for n in nodes)
+def record_stats(connect,realm,name,detail):
+    key=identity(realm,name)
+    if not key or not detail:return
+    now=int(time.time());stamp=detail["stamp"]
+    if not now-86400<stamp<=now:return
+    payload=json.dumps(detail["data"].get("rows",[]),ensure_ascii=False)
+    with connect() as db:
+        db.execute("INSERT INTO armory_stat_history VALUES (?,?,?,?) ON CONFLICT(region,slug,day) DO UPDATE SET payload=excluded.payload",(*key,stamp//86400,payload))
+        db.execute("DELETE FROM armory_stat_history WHERE day<?",(now//86400-90,))
+        db.execute("DELETE FROM armory_stat_history WHERE rowid IN (SELECT rowid FROM armory_stat_history ORDER BY day DESC LIMIT -1 OFFSET 10000)")
+def stat_history(connect,realm,name):
+    key=identity(realm,name)
+    if not key:return []
+    with connect() as db:records=db.execute("SELECT day,payload FROM armory_stat_history WHERE region=? AND slug=? ORDER BY day DESC LIMIT 90",key).fetchall()
+    return [dict(stamp=day*86400,rows=json.loads(payload)) for day,payload in records]
+def guild_recipes(connect,realm,characters,q="",profession="",character=""):
+    result={}
+    with connect() as db:
+        for p in characters[:5000]:
+            key=identity(realm,p["name"])
+            if not key or (character and character.casefold() not in p["name"].casefold()):continue
+            row=db.execute("SELECT payload,fetched FROM armory_sections WHERE region=? AND slug=? AND section='professions' AND fetched>?",(*key,int(time.time())-7*86400)).fetchone()
+            if not row:continue
+            for prof in json.loads(row[0]).get("professions",[]):
+                if profession and str(prof.get("id"))!=profession:continue
+                for recipe in prof.get("recipes",[]):
+                    if q and q.casefold() not in (recipe+" "+p["name"]).casefold():continue
+                    k=(prof["name"],recipe)
+                    if len(result)>=500 and k not in result:continue
+                    entry=result.setdefault(k,dict(name=recipe,profession=prof["name"],crafters=[]))
+                    if p["name"] not in entry["crafters"] and len(entry["crafters"])<100:entry["crafters"].append(p["name"])
+    return sorted(result.values(),key=lambda r:(r["profession"],r["name"].casefold()))

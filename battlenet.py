@@ -56,10 +56,11 @@ def normalized(value):
     return re.sub(r"[^a-z]","",label(value).lower())
 def ruleset(value):
     return {"normal":"PvE","pve":"PvE","pvp":"PvP","rp":"RP-PvE","roleplaying":"RP-PvE","rppve":"RP-PvE","rppvp":"RP-PvP","roleplaypvp":"RP-PvP","roleplayingpvp":"RP-PvP","hardcore":"Hardcore"}.get(normalized(value))
-def clean_roster(data,guild):
+def clean_roster(data,guild,metadata=None):
     parts=guild["realm"].split(":")
     if len(parts)!=4 or parts[1] not in ("EU","US"):raise ValueError("Unknown realm")
-    meta=obj(data.get("guild"))
+    stub=obj(data.get("guild"));meta=obj(metadata) if metadata is not None else stub
+    if metadata is not None and (type(stub.get("id")) is not int or stub["id"]!=meta.get("id")):raise ValueError("Guild roster ID mismatch")
     if label(meta.get("name")).casefold()!=guild["name"].casefold() or ruleset(meta.get("ruleset"))!=parts[2] or normalized(meta.get("faction"))!=parts[3].lower():raise ValueError("Guild identity mismatch")
     members=data.get("members")
     if not isinstance(members,list) or not members or len(members)>5000:raise ValueError("Invalid guild roster")
@@ -88,12 +89,21 @@ def refresh_roster(connect,guild,testing=False):
         token=credentials()
         if not token:return
         url=f"https://{region}.api.blizzard.com/data/wow/guild/{quote(slug,safe='')}/roster?"+urlencode({"namespace":"profile-forever-"+region,"locale":"en_US"})
-        people=clean_roster(read_json(Request(url,headers={"Authorization":"Bearer "+token,"Accept":"application/json"})),guild)
+        headers={"Authorization":"Bearer "+token,"Accept":"application/json"}
+        meta_url=f"https://{region}.api.blizzard.com/data/wow/guild/{quote(slug,safe='')}?"+urlencode({"namespace":"profile-forever-"+region,"locale":"en_US"})
+        meta=read_json(Request(meta_url,headers=headers))
+        people=clean_roster(read_json(Request(url,headers=headers)),guild,meta)
         with connect() as db:
             db.execute("BEGIN IMMEDIATE")
             current=db.execute("SELECT realm,name,approved FROM guilds WHERE id=?",(gid,)).fetchone()
             if not current or current[0]!=guild["realm"] or current[1]!=guild["name"] or not current[2]:return
-            db.execute("UPDATE bnet_rosters SET fetched=?,payload=? WHERE guild_id=? AND slug=? AND enabled=1",(now,json.dumps(people,ensure_ascii=False),gid,slug))
+            updated=db.execute("UPDATE bnet_rosters SET fetched=?,payload=? WHERE guild_id=? AND slug=? AND enabled=1",(now,json.dumps(people,ensure_ascii=False),gid,slug)).rowcount
+            if updated:
+                current_ids={(p["id"],p["name"].casefold()) for p in people}
+                for key,uid,cid in db.execute("SELECT character_key,user_id,character_id FROM bnet_claims WHERE guild_id=?",(gid,)).fetchall():
+                    if (cid,key) not in current_ids:
+                        db.execute("DELETE FROM character_claims WHERE guild_id=? AND character_key=? AND user_id=?",(gid,key,uid))
+                        db.execute("DELETE FROM bnet_claims WHERE guild_id=? AND character_key=?",(gid,key))
     except (OSError,ValueError,TypeError,KeyError,IndexError) as exc:log.warning("Blizzard roster refresh failed (%s)",type(exc).__name__)
 def cached_roster(db,gid):
     row=db.execute("SELECT fetched,payload FROM bnet_rosters WHERE guild_id=? AND enabled=1",(gid,)).fetchone()

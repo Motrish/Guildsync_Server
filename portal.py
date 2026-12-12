@@ -673,6 +673,8 @@ def install(app, connect, valid):
         # Character details are only available when the viewer may see the roster.
         roster=ginvite_roster(obj)
         metadata={p["name"].casefold():p for p in roster["characters"]} if roster else {}
+        from armory_v2 import guild_recipes
+        bnet_recipes=guild_recipes(connect,obj["realm"],roster["characters"] if roster else [],q,prof,char)
         def enrich(person):
             known=metadata.get(person["name"].casefold(),{})
             for field in ("classToken","level","role","specialization","main"):
@@ -700,7 +702,7 @@ def install(app, connect, valid):
             for person in recipe["crafters"]:enrich(person)
         total=len(found)
         resolved=sum(r["resolved"] for r in found)
-        return render_template("portal.html",view="recipes",guild=obj,recipes=found[(page-1)*50:page*50],professions=profs,q=q,profession=prof,character=char,page=page,pages=pages,total=total,resolved=resolved,crafter_count=len(crafters),show_recipes=True,manage=owner(obj),catalog_ready=bool(catalog),profession_overview=profession_overview,selected_recipe=selected_recipe,show_roster=bool(owner(obj) or roster_visible(obj)))
+        return render_template("portal.html",view="recipes",bnet_recipes=bnet_recipes,guild=obj,recipes=found[(page-1)*50:page*50],professions=profs,q=q,profession=prof,character=char,page=page,pages=pages,total=total,resolved=resolved,crafter_count=len(crafters),show_recipes=True,manage=owner(obj),catalog_ready=bool(catalog),profession_overview=profession_overview,selected_recipe=selected_recipe,show_roster=bool(owner(obj) or roster_visible(obj)))
     @bp.post("/guild/<gid>/recipe-visibility")
     def recipe_settings(gid):
         manage(gid)
@@ -797,7 +799,7 @@ def install(app, connect, valid):
         claimed=one("SELECT user_id FROM character_claims WHERE guild_id=? AND character_key=?",(gid,key))
         # Optional Blizzard API is consulted only for an authorized visible profile.
         from armory import equipment
-        from armory_v2 import SECTIONS, section_data, history
+        from armory_v2 import SECTIONS, section_data, history, attach_layouts, record_stats, stat_history
         visibility=one("SELECT public_sections FROM armory_visibility WHERE guild_id=?",(gid,))
         permitted=set(SECTIONS) if privileged else set(json.loads(visibility["public_sections"])) if visibility else set()
         if not (privileged or recipes_visible(obj)):permitted.discard("professions")
@@ -809,8 +811,11 @@ def install(app, connect, valid):
         gear=equipment(connect,obj["realm"],person["name"],person.get("classToken",""),testing=app.testing) if tab in ("gear","history") else dict(items=[],url="",message="",stamp=0)
         media=section_data(connect,obj["realm"],person["name"],"character-media",app.testing) if tab=="gear" and "character-media" in permitted else None
         detail=section_data(connect,obj["realm"],person["name"],tab,app.testing) if tab in SECTIONS else None
+        if tab=="specializations":attach_layouts(connect,obj["realm"],person["name"],detail,app.testing)
+        if tab=="statistics" and (privileged or own):record_stats(connect,obj["realm"],person["name"],detail)
         gear_history=history(connect,obj["realm"],person["name"],gear) if tab in ("gear","history") and (privileged or own) else []
-        return render_template("portal.html",view="character",armory_tab=tab,armory_tabs=tabs,armory_detail=detail,armory_media=media,gear_history=gear_history,guild=obj,person=person,group=group,profs=profs,character_recipes=recipe_list[:100],recipe_total=len(recipe_list),wish=wish[:100],character_loot=sorted(loot_rows,key=lambda v:-v["timestamp"])[:30],gear=gear,can_claim=can_claim,claimed=bool(claimed),own_claim=bool(claimed and g.user and claimed["user_id"]==g.user["id"]),manage=privileged)
+        stats_history=stat_history(connect,obj["realm"],person["name"]) if tab=="history" else []
+        return render_template("portal.html",view="character",armory_tab=tab,armory_tabs=tabs,armory_detail=detail,armory_media=media,gear_history=gear_history,stats_history=stats_history,guild=obj,person=person,group=group,profs=profs,character_recipes=recipe_list[:100],recipe_total=len(recipe_list),wish=wish[:100],character_loot=sorted(loot_rows,key=lambda v:-v["timestamp"])[:30],gear=gear,can_claim=can_claim,claimed=bool(claimed),own_claim=bool(claimed and g.user and claimed["user_id"]==g.user["id"]),manage=privileged)
     @bp.post("/guild/<gid>/claim")
     def claim(gid):
         require_login()
@@ -920,6 +925,9 @@ def install(app, connect, valid):
         with connect() as db:
             obj=write_owner(db,gid,"blizzard.roster.settings")
             if not obj["approved"]:abort(403)
+            for key,uid in db.execute("SELECT character_key,user_id FROM bnet_claims WHERE guild_id=?",(gid,)).fetchall():
+                db.execute("DELETE FROM character_claims WHERE guild_id=? AND character_key=? AND user_id=?",(gid,key,uid))
+            db.execute("DELETE FROM bnet_claims WHERE guild_id=?",(gid,))
             db.execute("INSERT INTO bnet_rosters(guild_id,slug,enabled) VALUES (?,?,?) ON CONFLICT(guild_id) DO UPDATE SET slug=excluded.slug,enabled=excluded.enabled,fetched=0,attempted=0,payload='[]'",(gid,slug,int(enabled)))
         return redirect(url_for("portal.settings",gid=gid))
     @bp.post("/account/battlenet/start")

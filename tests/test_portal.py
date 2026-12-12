@@ -9,7 +9,7 @@ class PortalTest(unittest.TestCase):
     def setUp(self):
         app.config.update(TESTING=True,SESSION_COOKIE_SECURE=False,PASSKEY_ORIGIN='https://guildsync.motrish.de',GUILD_STORAGE_LIMIT=16*1024*1024,GUILD_DAILY_UPLOAD_LIMIT=64*1024*1024)
         with connect() as db:
-            for table in ("account_calendars","character_claims","claim_requests","armory_attempt","armory_cache","passkey_challenges","passkeys","totp_enrollment","web_sessions","admin_mfa","security_audit","upload_budget","discord_raid_posts","discord_baseline","discord_seen","discord_config","raid_role_visibility","guild_view_data","guild_view_visibility","item_tooltips","item_catalog","ginvite_crafters","recipe_visibility","recipe_catalog","ginvite_rosters","ginvite_visibility","personal_feeds","hidden_events","members","guild_keys","guilds","users","attempts","snapshots"):
+            for table in ("bnet_claims","bnet_characters","bnet_state","bnet_rosters","armory_visibility","armory_stat_history","armory_history","armory_static","armory_sections","armory_section_attempt","account_calendars","character_claims","claim_requests","armory_attempt","armory_cache","passkey_challenges","passkeys","totp_enrollment","web_sessions","admin_mfa","security_audit","upload_budget","discord_raid_posts","discord_baseline","discord_seen","discord_config","raid_role_visibility","guild_view_data","guild_view_visibility","item_tooltips","item_catalog","ginvite_crafters","recipe_visibility","recipe_catalog","ginvite_rosters","ginvite_visibility","personal_feeds","hidden_events","members","guild_keys","guilds","users","attempts","snapshots"):
                 db.execute("DELETE FROM "+table)
             db.execute("INSERT INTO users(id,username,password,admin) VALUES (1,'leader',?,1)",(generate_password_hash("test-password-123"),))
             db.execute("INSERT INTO guilds(id,realm,name,owner,approved,visibility,calendar,names,statuses) VALUES ('g1','Forever','Guild A',1,1,'public',1,1,1)")
@@ -471,3 +471,49 @@ class CharacterProfileTests(PortalTest):
         self.assertIn("OAuth HTTP 401",logs.output[0])
         self.assertNotIn("fixture-secret",logs.output[0])
         self.assertNotIn("private-body",logs.output[0])
+
+    def test_armory_v2_cache_visibility_and_render(self):
+        import json
+        stamp=int(time.time())
+        with connect() as db:
+            db.execute("UPDATE guilds SET realm='Forever:EU:PvE:Alliance' WHERE id='g1'")
+            db.execute("INSERT INTO ginvite_visibility VALUES ('g1',1)")
+            db.execute("INSERT INTO ginvite_rosters VALUES (?,?,?)",("g1",stamp,json.dumps([dict(name="Test Mage",level=60,classToken="MAGE")])))
+            db.execute("INSERT INTO armory_sections VALUES (?,?,?,?,?)",("eu","test-mage","statistics",stamp,json.dumps(dict(rows=[dict(name="Intelligenz",value="314")]))))
+        path="/guild/g1/character/Test%20Mage?tab=statistics"
+        self.assertEqual(self.c.get(path).status_code,404)
+        self.login()
+        response=self.c.get(path)
+        self.assertEqual(response.status_code,200)
+        self.assertIn("314",response.get_data(as_text=True))
+        self.assertEqual(self.c.get("/guild/g1/character/Test%20Mage?tab=unknown").status_code,404)
+        with connect() as db:db.execute("INSERT INTO armory_visibility VALUES (?,?)",("g1",'["statistics"]'))
+        self.assertEqual(app.test_client().get(path).status_code,200)
+        self.assertEqual(app.test_client().get("/guild/g1/character/Test%20Mage?tab=history").status_code,404)
+    def test_armory_v2_parsers(self):
+        from armory_v2 import clean,media_url,tree_nodes,tree_index
+        base=dict(character=dict(name="Test",surname="Mage"))
+        self.assertEqual(clean("statistics",dict(base,intellect=dict(effective=314)), "test-mage","eu")["rows"][0]["value"],"effective: 314")
+        url="https://render.worldofwarcraft.com/forever-eu/character/20/123-main-raw.png"
+        self.assertEqual(media_url(url,"eu"),url)
+        for bad in ("https://evil.invalid/x","https://render.worldofwarcraft.com.evil.invalid/forever-eu/character/20/123-main-raw.png","https://render.worldofwarcraft.com/forever-eu/character/20/123-main-raw.png?x=1"):
+            self.assertEqual(media_url(bad,"eu"),"")
+        self.assertEqual(clean("reputations",dict(base,reputations=[dict(faction=dict(name="Test"),standing=dict(value=50,max=100))]),"test-mage","eu")["reputations"][0]["percent"],50)
+        self.assertEqual(tree_index(dict(spec_talent_trees=[dict(key=dict(href="https://example.invalid/data/wow/talent-tree/123/playable-specialization/7?namespace=x"))])),{"7":123})
+        nodes=tree_nodes(dict(spec_talent_nodes=[dict(display_row=2,display_col=3,ranks=[dict(tooltip=dict(talent=dict(id=42,name="Talent")))])]))
+        self.assertEqual(nodes[0]["column"],3)
+    def test_bnet_account_and_roster_identity(self):
+        from battlenet import clean_account,clean_roster
+        p=dict(id=123,name="Test",surname="Mage",slug="test-mage",level=60,playable_class=dict(id=8))
+        data=dict(wow_accounts=[dict(characters=[p])])
+        self.assertEqual(clean_account(data)[0]["id"],123)
+        guild=dict(realm="Forever:EU:PvE:Alliance",name="Guild A")
+        roster=dict(guild=dict(id=12),members=[dict(character=p,rank=1)])
+        meta=dict(id=12,name="Guild A",ruleset=dict(name="Normal"),faction=dict(type="ALLIANCE"))
+        self.assertEqual(clean_roster(roster,guild,meta)[0]["classToken"],"MAGE")
+        with self.assertRaises(ValueError):clean_roster(roster,guild,dict(meta,id=13))
+        with self.assertRaises(ValueError):clean_roster(roster,guild,dict(meta,faction=dict(type="HORDE")))
+    def test_bnet_callback_without_state_rejected(self):
+        self.login()
+        response=self.c.get("/account/battlenet/callback?state=bad&code=bad")
+        self.assertIn(response.status_code,(400,403))
