@@ -5,7 +5,7 @@ from urllib.request import Request
 from urllib.error import HTTPError
 from armory import credentials, read_json, character_slug, character_matches, log
 
-SECTIONS={"statistics":"Werte","specializations":"Talente","professions":"Berufe","reputations":"Ruf","pvp-summary":"PvP","quests":"Quests","quests/completed":"Abgeschlossene Quests","achievements":"Erfolge","collections/mounts":"Reittiere","collections/pets":"Begleiter","collections/toys":"Spielzeuge","character-media":"Charakterbild"}
+SECTIONS={"statistics":"Werte","specializations":"Talente","professions":"Berufe","reputations":"Ruf","pvp-summary":"PvP","quests":"Quests","quests/completed":"Abgeschlossene Quests","character-media":"Charakterbild"}
 SCHEMA="""
 CREATE TABLE IF NOT EXISTS armory_visibility(guild_id TEXT PRIMARY KEY REFERENCES guilds(id),public_sections TEXT NOT NULL DEFAULT '[]');
 CREATE TABLE IF NOT EXISTS armory_sections(region TEXT,slug TEXT,section TEXT,fetched INTEGER NOT NULL,payload TEXT NOT NULL,PRIMARY KEY(region,slug,section));
@@ -35,7 +35,7 @@ def media_url(value,region):
     try:p=urlsplit(value)
     except ValueError:return ""
     if p.scheme!="https" or p.netloc!="render.worldofwarcraft.com" or p.query or p.fragment:return ""
-    if not re.fullmatch(r"/forever-"+region+r"/character/[0-9]+/[0-9]+-(?:avatar|avatar-sd|main-raw|main-sd-raw)\.(?:png|jpg|webp)",p.path):return ""
+    if not re.fullmatch(r"/forever-"+region+r"/character/[0-9]+/[0-9]+-(?:avatar|avatar-sd|inset|main|main-raw|main-sd-raw)\.(?:png|jpg|jpeg|webp)",p.path):return ""
     return value
 STAT_LABELS=dict(health="Lebenspunkte",power="Ressource",strength="Stärke",agility="Beweglichkeit",intellect="Intelligenz",stamina="Ausdauer",spirit="Willenskraft",spell_healing="Zauberheilung",spell_power="Zauberschaden",armor="Rüstung",defense="Verteidigung",attack_power="Angriffskraft",mana_regen="Manaregeneration",mana_regen_combat="Manaregeneration im Kampf",spell_crit="Zauberkritisch",melee_crit="Nahkampfkritisch",ranged_crit="Fernkampfkritisch",spell_hit="Zaubertreffer",melee_hit="Nahkampftreffer",ranged_hit="Fernkampftreffer",fire_resistance="Feuerwiderstand",nature_resistance="Naturwiderstand",frost_resistance="Frostwiderstand",shadow_resistance="Schattenwiderstand",arcane_resistance="Arkanwiderstand")
 def stat_value(v):
@@ -56,9 +56,12 @@ def clean(section,data,slug,region):
     if "character" in data and not character_matches(data["character"],slug):raise ValueError("Character mismatch")
     if section=="character-media":
         assets={v.get("key"):media_url(v.get("value"),region) for v in arr(data.get("assets"),10) if isinstance(v,dict) and isinstance(v.get("key"),str)}
-        return {"render":assets.get("main-raw") or assets.get("main-sd-raw") or "","avatar":assets.get("avatar") or assets.get("avatar-sd") or ""}
+        render=assets.get("main-raw") or assets.get("main-sd-raw") or assets.get("main") or assets.get("inset") or ""
+        avatar=assets.get("avatar") or assets.get("avatar-sd") or ""
+        if not render and not avatar:raise ValueError("No usable character media URL")
+        return {"render":render,"avatar":avatar}
     if section=="statistics":
-        return {"rows":[{"name":STAT_LABELS.get(k,k.replace("_"," ").capitalize()),"value":stat_value(v)} for k,v in data.items() if not k.startswith("_") and k!="character" and stat_value(v)]+([{"name":"Ressourcentyp","value":label(data.get("power_type"))}] if label(data.get("power_type")) else [])}
+        return {"rows":[{"key":k,"name":STAT_LABELS.get(k,k.replace("_"," ").capitalize()),"value":stat_value(v)} for k,v in data.items() if not k.startswith("_") and k!="character" and stat_value(v)]+([{"key":"power_type","name":"Ressourcentyp","value":label(data.get("power_type"))}] if label(data.get("power_type")) else [])}
     if section=="reputations":
         result=[]
         for v in arr(data.get("reputations"),300):
@@ -66,7 +69,7 @@ def clean(section,data,slug,region):
             if not name:continue
             val=number(s.get("value"));maximum=number(s.get("max"));minimum=number(s.get("min")) or 0
             pct=round(max(0,min(100,100*(val-minimum)/(maximum-minimum)))) if val is not None and maximum is not None and maximum>minimum else None
-            result.append(dict(name=name,standing=label(s.get("name")),value=val,maximum=maximum,percent=pct))
+            result.append(dict(id=obj(d.get("faction")).get("id"),name=name,standing=label(s.get("name")),value=val,maximum=maximum,percent=pct))
         return {"reputations":result}
     if section=="specializations":
         groups=[]
@@ -79,7 +82,7 @@ def clean(section,data,slug,region):
                     name=label(talent) or label(spell.get("spell")) or label(a.get("name"))
                     tid=talent.get("id")
                     if not name and type(tid) is int:name="#"+str(tid)
-                    if name:talents.append(dict(id=tid if type(tid) is int else 0,name=name,description=label(spell.get("description")),rank=number(a.get("rank",a.get("talent_rank"))),row=number(a.get("row")),column=number(a.get("column"))))
+                    if name:talents.append(dict(id=tid if type(tid) is int else 0,spell_id=obj(spell.get("spell")).get("id"),name=name,description=label(spell.get("description")),rank=number(a.get("rank",a.get("talent_rank"))),row=number(a.get("row")),column=number(a.get("column"))))
                 trees.append(dict(spec_id=obj(tr.get("specialization")).get("id"),name=label(tr.get("specialization_name")) or label(tr.get("specialization")) or label(tr.get("talent_tree")) or label(tr.get("name")) or "Talentgruppe",points=number(tr.get("spent_points",tr.get("points_spent"))),talents=talents))
             groups.append(dict(active=d.get("is_active") is True,name=label(d.get("name")) or "Skillung "+str(len(groups)+1),trees=trees))
         return {"groups":groups}
@@ -94,17 +97,32 @@ def clean(section,data,slug,region):
                 result.append(dict(id=p.get("id") if type(p.get("id")) is int else 0,name=name,tier=label(t.get("tier")),skill=number(t.get("skill_points",t.get("skill"))),maximum=number(t.get("max_skill_points",t.get("max_skill"))),recipes=recipes))
         return {"professions":result}
     if section=="quests":
-        return {"active":names(data.get("in_progress")),"completed":names(data.get("completed")),"active_count":len(data["in_progress"]) if isinstance(data.get("in_progress"),list) else None,"completed_count":len(data["completed"]) if isinstance(data.get("completed"),list) else None}
+        from armory_ui import quest_records
+        return {"active":names(data.get("in_progress")),"completed":names(data.get("completed")),"active_records":quest_records(data.get("in_progress")),"active_count":len(data["in_progress"]) if isinstance(data.get("in_progress"),list) else None,"completed_count":len(data["completed"]) if isinstance(data.get("completed"),list) else None}
     if section=="quests/completed":
         values=data.get("quests")
         if not isinstance(values,list):raise ValueError("Completed quests missing")
-        return {"total":len(values),"names":names(values)}
+        from armory_ui import quest_records
+        return {"total":len(values),"names":names(values),"records":quest_records(values)}
     if section=="achievements":
         return {"total":number(data.get("total_quantity")),"points":number(data.get("total_points")),"names":names([v for v in arr(data.get("achievements")) if obj(v).get("completed_timestamp")])}
     if section.startswith("collections/"):
         key=section.split("/")[1];values=arr(data.get(key))
         return {"total":len(values),"names":names(values)}
     if section=="pvp-summary":
+        rank=obj(data.get("pvp_rank"));rank_id=rank.get("rank") if type(rank.get("rank")) is int else rank.get("id")
+        rows=[]
+        for k,title in (("honorable_kills","Ehrenhafte Siege"),("honor","Ehre"),("honor_level","Ehrenstufe"),("pvp_rank","PvP-Rang")):
+            value=data.get(k);display=stat_value(value) or label(value)
+            if k=="honorable_kills" and isinstance(value,dict):
+                for key,caption in (("lifetime","Ehrenhafte Siege gesamt"),("today","Heute"),("yesterday","Gestern"),("this_week","Diese Woche"),("last_week","Letzte Woche")):
+                    if number(value.get(key)) is not None:rows.append(dict(name=caption,value=str(value[key])))
+            if display:rows.append(dict(name=title,value=display))
+        maps=[]
+        for v in arr(data.get("pvp_map_statistics"),100):
+            d=obj(v);stats=obj(d.get("match_statistics"));name=label(d.get("pvp_map")) or label(d.get("map"))
+            if name:maps.append(dict(name=name,value=stat_value(stats),stats=[dict(name=caption,value=stats[k]) for k,caption in (("played","Gespielt"),("won","Gewonnen"),("lost","Verloren"),("draw","Unentschieden")) if number(stats.get(k)) is not None]))
+        return dict(rows=rows,rank=rank_id if type(rank_id) is int and 1<=rank_id<=14 else 0,rank_name=label(rank.get("title")) or label(rank),maps=maps)
         return {"rows":[dict(name="Ehrenhafte Siege",value=stat_value(data.get("honorable_kills"))),dict(name="PvP-Rang",value=label(data.get("pvp_rank")) or label(obj(data.get("pvp_rank")).get("title")) or stat_value(data.get("pvp_rank")) or (str(obj(data.get("pvp_rank"))["rank"]) if number(obj(data.get("pvp_rank")).get("rank")) is not None else ""))],"maps":[dict(name=label(obj(v).get("pvp_map")),value=stat_value(obj(v).get("match_statistics"))) for v in arr(data.get("pvp_map_statistics"),100)]}
     raise ValueError("Unknown section")
 def section_data(connect,realm,name,section,testing=False):
@@ -113,7 +131,10 @@ def section_data(connect,realm,name,section,testing=False):
     region,slug=key;now=int(time.time());args=(region,slug,section)
     with connect() as db:
         row=db.execute("SELECT fetched,payload FROM armory_sections WHERE region=? AND slug=? AND section=?",args).fetchone()
-    if row and now-row[0]<21600:return dict(stamp=row[0],data=json.loads(row[1]))
+    if row and now-row[0]<21600:
+        cached=json.loads(row[1])
+        current=(section!="character-media" or cached.get("render") or cached.get("avatar")) and (section!="quests" or "active_records" in cached) and (section!="quests/completed" or "records" in cached) and (section!="pvp-summary" or "rank" in cached) and (section!="specializations" or all("spell_id" in t for g in cached.get("groups",[]) for tree in g.get("trees",[]) for t in tree.get("talents",[])))
+        if current or testing:return dict(stamp=row[0],data=cached)
     if testing or not os.getenv("BLIZZARD_CLIENT_ID") or not os.getenv("BLIZZARD_CLIENT_SECRET"):return None
     with connect() as db:
         db.execute("BEGIN IMMEDIATE")
@@ -161,7 +182,7 @@ def history(connect,realm,name,gear):
         result.append(dict(stamp=day*86400,changes=changes,initial=prev is None))
     return result
 
-def static_data(connect,region,key,path,parser,testing):
+def static_data(connect,region,key,path,parser,testing,budget_prefix="armory-budget",maximum=12):
     now=int(time.time())
     with connect() as db:
         row=db.execute("SELECT fetched,payload FROM armory_static WHERE region=? AND key=?",(region,key)).fetchone()
@@ -169,11 +190,11 @@ def static_data(connect,region,key,path,parser,testing):
     if testing or not os.getenv("BLIZZARD_CLIENT_ID") or not os.getenv("BLIZZARD_CLIENT_SECRET"):return json.loads(row[1]) if row else None
     with connect() as db:
         db.execute("BEGIN IMMEDIATE")
-        budget="armory-budget:"+str(now//60)
+        budget=budget_prefix+":"+str(now//60)
         count=db.execute("SELECT value FROM portal_config WHERE name=?",(budget,)).fetchone()
         attempt=db.execute("SELECT attempted FROM armory_section_attempt WHERE region=? AND slug='@static' AND section=?",(region,key)).fetchone()
-        if (count and int(count[0])>=12) or (attempt and now-attempt[0]<900):return json.loads(row[1]) if row else None
-        db.execute("DELETE FROM portal_config WHERE name LIKE 'armory-budget:%' AND name<>?",(budget,))
+        if (count and int(count[0])>=maximum) or (attempt and now-attempt[0]<900):return json.loads(row[1]) if row else None
+        db.execute("DELETE FROM portal_config WHERE name LIKE ? AND name<>?",(budget_prefix+":%",budget))
         db.execute("INSERT INTO portal_config VALUES (?, '1') ON CONFLICT(name) DO UPDATE SET value=CAST(value AS INTEGER)+1",(budget,))
         db.execute("INSERT INTO armory_section_attempt VALUES (?,'@static',?,?) ON CONFLICT(region,slug,section) DO UPDATE SET attempted=excluded.attempted",(region,key,now))
     try:
@@ -185,6 +206,9 @@ def static_data(connect,region,key,path,parser,testing):
         with connect() as db:
             db.execute("INSERT INTO armory_static VALUES (?,?,?,?) ON CONFLICT(region,key) DO UPDATE SET fetched=excluded.fetched,payload=excluded.payload",(region,key,now,payload))
             db.execute("DELETE FROM armory_static WHERE fetched<?",(now-7*86400,))
+            db.execute("DELETE FROM armory_static WHERE rowid IN (SELECT rowid FROM armory_static ORDER BY fetched DESC LIMIT -1 OFFSET 20000)")
+            db.execute("DELETE FROM armory_section_attempt WHERE attempted<?",(now-7*86400,))
+            db.execute("DELETE FROM armory_section_attempt WHERE rowid IN (SELECT rowid FROM armory_section_attempt ORDER BY attempted DESC LIMIT -1 OFFSET 30000)")
         return data
     except (OSError,ValueError,TypeError,KeyError,OverflowError) as exc:log.warning("Armory talent layout unavailable (%s)",type(exc).__name__)
     return json.loads(row[1]) if row and now-row[0]<7*86400 else None
@@ -205,7 +229,7 @@ def tree_nodes(raw):
         tid=talent.get("id");row=d.get("display_row");col=d.get("display_col")
         if type(tid) is not int or type(row) is not int or type(col) is not int or not 1<=row<=20 or not 1<=col<=8:continue
         name=label(talent) or label(spell.get("spell"))
-        if name:out.append(dict(id=tid,row=row,column=col,name=name,max_rank=len(ranks),description=label(spell.get("description"))))
+        if name:out.append(dict(id=tid,spell_id=obj(spell.get("spell")).get("id"),row=row,column=col,name=name,max_rank=len(ranks),description=label(spell.get("description"))))
     return out
 def attach_layouts(connect,realm,name,detail,testing):
     key=identity(realm,name)
@@ -220,7 +244,7 @@ def attach_layouts(connect,realm,name,detail,testing):
             if type(spec) is not int or str(spec) not in index:continue
             if spec not in loaded:
                 tid=index[str(spec)]
-                loaded[spec]=static_data(connect,region,"tree-"+str(spec),f"/data/wow/talent-tree/{tid}/playable-specialization/{spec}",tree_nodes,testing)
+                loaded[spec]=static_data(connect,region,"tree-v2-"+str(spec),f"/data/wow/talent-tree/{tid}/playable-specialization/{spec}",tree_nodes,testing)
             nodes=loaded[spec]
             if not nodes:continue
             chosen={t.get("id"):t for t in tree["talents"] if t.get("id")}
