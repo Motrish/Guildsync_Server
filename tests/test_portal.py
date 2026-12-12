@@ -451,3 +451,23 @@ class CharacterProfileTests(PortalTest):
         d=dict(character=dict(name="Test Mage"),equipped_items=[dict(item=dict(id=42),name="Test item",slot=dict(name="Kopf"),quality=dict(type="EPIC"),level=dict(value=60))])
         self.assertEqual(clean_equipment(d,"test-mage")[0]["quality"],4)
         with self.assertRaises(ValueError):clean_equipment(d,"other")
+
+    def test_armory_forever_split_name(self):
+        from armory import clean_equipment
+        d=dict(character=dict(name="Test",surname="Mage"),equipped_items=[dict(item=dict(id=42),name="Test item",slot=dict(type="HEAD"))])
+        self.assertEqual(clean_equipment(d,"test-mage")[0]["id"],42)
+        with self.assertRaises(ValueError):clean_equipment(d,"test-other")
+        with self.assertRaises(ValueError):clean_equipment(d,"test")
+        d["character"]=dict(name="Test",name_search="Test Mage")
+        self.assertEqual(clean_equipment(d,"test-mage")[0]["id"],42)
+    def test_armory_failure_diagnostics_no_secrets(self):
+        from unittest.mock import patch
+        from urllib.error import HTTPError
+        from armory import equipment
+        with patch.dict(os.environ,BLIZZARD_CLIENT_ID="fixture-client",BLIZZARD_CLIENT_SECRET="fixture-secret"),patch("armory.credentials",side_effect=HTTPError("https://example.invalid/fixture-secret",401,"private-body",{},None)):
+            with self.assertLogs("gunicorn.error.armory",level="WARNING") as logs:
+                result=equipment(connect,"Forever:EU:PvE:Alliance","Fixture Mage")
+        self.assertFalse(result["items"])
+        self.assertIn("OAuth HTTP 401",logs.output[0])
+        self.assertNotIn("fixture-secret",logs.output[0])
+        self.assertNotIn("private-body",logs.output[0])

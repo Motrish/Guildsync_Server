@@ -1,11 +1,13 @@
 """Optional public Blizzard profile API, fixed endpoints, bounded responses and cache."""
 import base64
 import json
+import logging
 import os
 import re
 import threading
 import time
 from urllib.parse import quote, urlencode
+from urllib.error import HTTPError, URLError
 from urllib.request import Request, build_opener, HTTPRedirectHandler
 
 SCHEMA="""CREATE TABLE IF NOT EXISTS armory_cache (
@@ -14,6 +16,7 @@ payload TEXT NOT NULL, PRIMARY KEY(region,slug));
 CREATE TABLE IF NOT EXISTS armory_attempt (region TEXT NOT NULL,slug TEXT NOT NULL,attempted INTEGER NOT NULL,PRIMARY KEY(region,slug));"""
 class NoRedirect(HTTPRedirectHandler):
     def redirect_request(self,*args,**kwargs):return None
+log=logging.getLogger('gunicorn.error').getChild('armory')
 _lock=threading.Lock()
 _token=None
 _opener=build_opener(NoRedirect())
@@ -41,9 +44,21 @@ def credentials():
     if not isinstance(token,str) or not 1<=len(token)<=8192 or "\n" in token or "\r" in token:raise ValueError("Invalid OAuth token")
     _token=(token,now+max(0,min(int(result.get("expires_in",300)),86400)-60))
     return token
+def character_matches(character,slug):
+    if not isinstance(character,dict):return False
+    name=character.get("name")
+    surname=character.get("surname")
+    # Forever has separate name/surname fields. Do not match on first name alone
+    # when a surname is supplied. Continue to accept the original full-name shape.
+    if isinstance(surname,str) and surname.strip():
+        if not isinstance(name,str):return False
+        return character_slug(name+" "+surname)==slug or (character_slug(name)==slug and slug.endswith("-"+character_slug(surname)))
+    if character_slug(name)==slug:return True
+    full=character.get("name_search")
+    return isinstance(name,str) and isinstance(full,str) and character_slug(full)==slug and character_slug(full).startswith(character_slug(name)+"-")
 def clean_equipment(data,slug):
     character=data.get("character")
-    if not isinstance(character,dict) or character_slug(character.get("name"))!=slug:raise ValueError("Character mismatch")
+    if not character_matches(character,slug):raise ValueError("Character mismatch")
     values=data.get("equipped_items")
     if not isinstance(values,list) or len(values)>40:raise ValueError("Invalid equipment")
     result=[]
@@ -66,7 +81,9 @@ def equipment(connect,realm,name,class_token="",testing=False):
     parts=realm.split(":")
     region=parts[1].lower() if len(parts)==4 and parts[0]=="Forever" else ""
     slug=character_slug(name)
-    if region not in ("eu","us") or not slug:return dict(items=[],stamp=0,url="",message="Arsenal nicht verfügbar: Realm-Identität oder Name fehlt.")
+    if region not in ("eu","us") or not slug:
+        if not testing:log.warning("Armory skipped: unsupported realm identity or invalid character name")
+        return dict(items=[],stamp=0,url="",message="Arsenal nicht verfügbar: Realm-Identität oder Name fehlt.")
     url="https://worldofwarcraft.blizzard.com/de-de/forever/"+region+"/armory/character/"+quote(slug,safe="")
     result=dict(items=[],stamp=0,url=url,message="Blizzard-Arsenal derzeit nicht verfügbar.")
     now=int(time.time())
@@ -76,6 +93,7 @@ def equipment(connect,realm,name,class_token="",testing=False):
             if not row:return None
             return row[0],json.loads(row[1])
     if not os.environ.get("BLIZZARD_CLIENT_ID") or not os.environ.get("BLIZZARD_CLIENT_SECRET") or testing:
+        if not testing:log.warning("Armory skipped: Blizzard client credentials missing")
         result["message"]="Blizzard-API noch nicht eingerichtet."
         return result
     old=cached()
@@ -99,17 +117,33 @@ def equipment(connect,realm,name,class_token="",testing=False):
                         db.execute("DELETE FROM armory_attempt WHERE attempted<?",(now-7*86400,))
                         db.execute("DELETE FROM armory_attempt WHERE rowid IN (SELECT rowid FROM armory_attempt ORDER BY attempted DESC LIMIT -1 OFFSET 10000)")
                 if allowed:
+                    stage="OAuth"
                     try:
                         token=credentials()
                         if token:
+                            stage="equipment"
                             endpoint=f"https://{region}.api.blizzard.com/profile/wow/character/{quote(slug,safe='')}/equipment?"+urlencode({"namespace":"profile-forever-"+region,"locale":"de_DE" if region=="eu" else "en_US"})
-                            values=clean_equipment(read_json(Request(endpoint,headers={"Authorization":"Bearer "+token,"Accept":"application/json"})),slug)
+                            data=read_json(Request(endpoint,headers={"Authorization":"Bearer "+token,"Accept":"application/json"}))
+                            stage="validation"
+                            values=clean_equipment(data,slug)
+                            if not values:log.warning("Armory returned no usable items (region=%s)",region)
                             if values:
                                 with connect() as db:
                                     db.execute("INSERT INTO armory_cache VALUES (?,?,?,?) ON CONFLICT(region,slug) DO UPDATE SET fetched=excluded.fetched,payload=excluded.payload",(region,slug,now,json.dumps(values,ensure_ascii=False)))
                                     db.execute("DELETE FROM armory_cache WHERE fetched<?",(now-7*86400,))
                                     db.execute("DELETE FROM armory_cache WHERE rowid IN (SELECT rowid FROM armory_cache ORDER BY fetched DESC LIMIT -1 OFFSET 10000)")
-                    except (OSError,ValueError,TypeError,KeyError,OverflowError):pass
+                                log.info("Armory equipment cached (region=%s, items=%d)",region,len(values))
+                    except HTTPError as exc:
+                        log.warning("Armory %s HTTP %s (region=%s)",stage,exc.code,region)
+                        if stage=="OAuth":result["message"]="Blizzard-Anmeldung fehlgeschlagen. API-Konfiguration prüfen."
+                        elif exc.code==404:result["message"]="Blizzard hat für diesen Charakter keine Ausrüstung geliefert (404)."
+                        else:result["message"]="Blizzard-Ausrüstung momentan nicht abrufbar."
+                    except (URLError,OSError) as exc:
+                        log.warning("Armory %s connection failed (%s, region=%s)",stage,type(exc).__name__,region)
+                    except (ValueError,TypeError,KeyError,OverflowError) as exc:
+                        # Never log upstream payloads, response bodies, authorization headers or URLs.
+                        log.warning("Armory %s rejected response (%s, region=%s)",stage,type(exc).__name__,region)
+                        if stage=="validation":result["message"]="Blizzard-Antwort konnte nicht eindeutig zugeordnet oder verarbeitet werden."
             finally:_lock.release()
     old=cached()
     if old and now-old[0]<=7*86400:
