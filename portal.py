@@ -61,6 +61,8 @@ def install(app, connect, valid):
         CREATE TABLE IF NOT EXISTS personal_feeds (digest TEXT PRIMARY KEY, guild_id TEXT NOT NULL, user_id INTEGER NOT NULL, character TEXT NOT NULL, created INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS attempts (bucket TEXT PRIMARY KEY, start INTEGER NOT NULL, count INTEGER NOT NULL);
         """)
+        from armory import SCHEMA as ARMORY_SCHEMA
+        db.executescript(ARMORY_SCHEMA)
         initialize_assets(db)
         db.executescript(DISCORD_SCHEMA)
         db.executescript(SECURITY_SCHEMA)
@@ -623,6 +625,7 @@ def install(app, connect, valid):
             user=write_user(db)
             obj=db.execute("SELECT * FROM guilds WHERE id=?",(gid,)).fetchone()
             if not obj or not member_of(db,gid,user["id"]):abort(404)
+            if obj["owner"]!=user["id"] and not user["admin"] and not db.execute("SELECT 1 FROM ginvite_visibility WHERE guild_id=? AND visible=1",(gid,)).fetchone():abort(404)
             group=find_group(db,obj,name.casefold())
             if not group:abort(404)
             people=[group["main"]]+group["twinks"]
@@ -702,6 +705,7 @@ def install(app, connect, valid):
     @bp.get("/my-calendar/<token>.ics")
     def account_calendar(token):
         if len(token)>100:abort(404)
+        rate("account-calendar-ip:"+str(request.remote_addr),120,60)
         row=one("SELECT * FROM account_calendars WHERE digest=?",(digest(token),))
         if not row:abort(404)
         by_guild={}
@@ -709,7 +713,7 @@ def install(app, connect, valid):
         lines=["BEGIN:VCALENDAR","VERSION:2.0","PRODID:-//Guildwatch//Personal Calendar//DE","CALSCALE:GREGORIAN","X-WR-CALNAME:Guildwatch"]
         for gid,keys in by_guild.items():
             obj=guild(gid)
-            if not obj["calendar"] or not obj["approved"]:continue
+            if not obj["calendar"] or not obj["approved"] or not obj["names"] or not obj["statuses"]:continue
             data=snapshot(obj,True)
             now=dt.datetime.now(ZoneInfo(obj["timezone"])).date()
             stamp=dt.datetime.fromtimestamp(data["exportedAt"],dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
