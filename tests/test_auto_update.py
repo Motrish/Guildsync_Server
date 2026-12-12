@@ -47,7 +47,23 @@ cat >/dev/null
 echo "ci $*" >> "$MOCK_LOG"
 [[ "${CI_OK:-0}" == 1 ]]
 """
+CURL=r"""#!/bin/bash
+[[ "${SIGNATURE_MISSING:-0}" == 0 ]] || exit 22
+if [[ "${SIGNATURE_BAD:-0}" == 1 ]]; then printf invalid > "${@: -1}"; else cp "$TEST_SIGNATURE" "${@: -1}"; fi
+"""
 class HostUpdaterTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.keydir=tempfile.TemporaryDirectory()
+        cls.addClassCleanup(cls.keydir.cleanup)
+        d=pathlib.Path(cls.keydir.name)
+        cls.pub=d/"public.pem";cls.signature=d/"signature"
+        private=d/"private.pem";manifest=d/"manifest"
+        subprocess.run(["openssl","genpkey","-algorithm","RSA","-pkeyopt","rsa_keygen_bits:2048","-out",str(private)],check=True,capture_output=True)
+        subprocess.run(["openssl","pkey","-in",str(private),"-pubout","-out",str(cls.pub)],check=True,capture_output=True)
+        manifest.write_bytes(("Guildwatch_Server\n"+NEW+"\n").encode())
+        subprocess.run(["openssl","dgst","-sha256","-sign",str(private),"-out",str(cls.signature),str(manifest)],check=True)
+
     def setUp(self):
         self.tmp=tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
@@ -55,10 +71,11 @@ class HostUpdaterTests(unittest.TestCase):
         self.bin=self.root/"bin"; self.bin.mkdir()
         self.log=self.root/"log";self.log.touch()
         self.head=self.root/"head";self.head.write_text(OLD+"\n")
-        for name,body in (("git",GIT),("docker",DOCKER),("python3",PYTHON)):
+        for name,body in (("git",GIT),("docker",DOCKER),("python3",PYTHON),("curl",CURL)):
             p=self.bin/name;p.write_text(body);p.chmod(0o755)
-        self.state=self.root/"state"
-        self.env=dict(os.environ,PATH=str(self.bin)+":"+os.environ["PATH"],GUILDSYNC_UPDATE_STATE_DIR=str(self.state),MOCK_LOG=str(self.log),MOCK_HEAD=str(self.head),CANDIDATE=NEW,OLD_SHA=OLD,CI_OK="1")
+        self.state=self.root/"state";self.state.mkdir()
+        (self.state/"update-public.pem").write_bytes(self.pub.read_bytes())
+        self.env=dict(os.environ,PATH=str(self.bin)+":"+os.environ["PATH"],GUILDSYNC_UPDATE_STATE_DIR=str(self.state),MOCK_LOG=str(self.log),MOCK_HEAD=str(self.head),CANDIDATE=NEW,OLD_SHA=OLD,CI_OK="1",TEST_SIGNATURE=str(self.signature))
     def run_update(self,**flags):
         return subprocess.run(["bash",str(SCRIPT)],env=dict(self.env,**flags),text=True,capture_output=True,timeout=15)
     def test_legacy_origin(self):
@@ -91,3 +108,19 @@ class HostUpdaterTests(unittest.TestCase):
         self.assertNotEqual(r.returncode,0)
         self.assertEqual(self.head.read_text().strip(),OLD)
         self.assertNotIn(" build ",self.log.read_text())
+
+    def test_missing_signature(self):
+        r=self.run_update(SIGNATURE_MISSING="1")
+        self.assertEqual(r.returncode,0,r.stderr)
+        self.assertEqual(self.head.read_text().strip(),OLD)
+        self.assertNotIn("docker ",self.log.read_text())
+    def test_bad_signature(self):
+        r=self.run_update(SIGNATURE_BAD="1")
+        self.assertNotEqual(r.returncode,0)
+        self.assertEqual(self.head.read_text().strip(),OLD)
+        self.assertNotIn("docker ",self.log.read_text())
+    def test_missing_trust_key(self):
+        (self.state/"update-public.pem").unlink()
+        r=self.run_update()
+        self.assertNotEqual(r.returncode,0)
+        self.assertEqual(self.head.read_text().strip(),OLD)

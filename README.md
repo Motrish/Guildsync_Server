@@ -105,3 +105,19 @@ Existing web sessions are invalidated once. Platform administrators must enroll 
 API limits: 600 requests/min/IP, 60/min/upload key, 12 writes/min/key, 60 writes/min/guild, 64 MiB uploaded/guild/UTC day, 16 MiB persisted imported data/guild and at most 5,000 crafter records. Existing over-quota data is not deleted. A rejected upload rolls back its changes. Discord lookup queue: 16 pending globally and 12 lookups/min/guild, at most three new event and three loot messages per guild per polling cycle; unsent entries are retried from the stored snapshot while present.
 
 The containers now use read-only root filesystems, drop Linux capabilities, prohibit privilege escalation, limit CPU/memory/PIDs and use an isolated temporary filesystem. For compatibility the existing published port is preserved. Set `GUILDWATCH_BIND_ADDRESS=127.0.0.1` for a host-local reverse proxy, or use a restricted private interface/network for a remote reverse proxy; block external access to port 8080. Set `GUILDWATCH_TRUSTED_HOSTS=guildsync.motrish.de,guild.watch,127.0.0.1,localhost` to match actual hostnames including internal health probes. Enable proxy trust only behind a trusted proxy that overwrites forwarding headers. Keep database and backups private. Calendar URL tokens should be redacted in upstream proxy access logs.
+
+### Signed automatic updates (mandatory after security upgrade)
+
+The first hardened server/client version must be installed from a separately trusted checkout or artifact. Stop the old updater before this one-time transition. The new server updater requires BOTH successful push CI and a detached RSA/SHA-256 approval signature for the exact commit. The desktop updater requires a detached RSA/SHA-256 signature binding repository, release tag, asset filename and content hash. No private signing key is stored in GitHub or shipped to clients.
+
+On a separate trusted signing workstation (not the Docker host or repository), create the signing key:
+
+```bash
+umask 077
+openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -aes-256-cbc -out guildwatch-signing-private.pem
+openssl pkey -in guildwatch-signing-private.pem -pubout -out guildwatch-update-public.pem
+```
+
+Transfer only the public key independently to the root-owned server state directory as `/var/lib/guildsync-auto-update/update-public.pem` (root:root, 0644; parent 0700) and each Windows user's `%LOCALAPPDATA%/Guildsync/update-public.pem`. Verify its fingerprint out of band. Keep the encrypted private key offline. After reviewing the exact artifact/commit and confirming CI, use the trusted copy of `scripts/sign-release.sh PRIVATE_PEM Server COMMIT_SHA` or `scripts/sign-release.sh PRIVATE_PEM Sync|Addon AUTO_RELEASE_TAG` on the signing workstation with authenticated gh CLI. Do not sign an unreviewed download. The script uploads only the detached signature, never the private key. The deployed updater automatically checks and installs approved versions; unsigned releases are not installed. Signing is a manual independent approval, not a fully automated signing service. Key rotation requires independent redistribution of the new public key. If the key or GitHub account is compromised, disable auto-updates immediately and rotate trust manually.
+
+The server checks current main, so approve the latest successful main commit, not a stale commit. The original server updater cannot verify signatures; disable it before bootstrapping the security version. Review and manually install the initial hardened desktop binary; an older updater cannot enforce signatures either.
