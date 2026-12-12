@@ -7,9 +7,9 @@ from werkzeug.security import generate_password_hash
 
 class PortalTest(unittest.TestCase):
     def setUp(self):
-        app.config.update(TESTING=True,SESSION_COOKIE_SECURE=False,ADMIN_MFA_REQUIRED=False,GUILD_STORAGE_LIMIT=16*1024*1024,GUILD_DAILY_UPLOAD_LIMIT=64*1024*1024)
+        app.config.update(TESTING=True,SESSION_COOKIE_SECURE=False,PASSKEY_ORIGIN='https://guildsync.motrish.de',GUILD_STORAGE_LIMIT=16*1024*1024,GUILD_DAILY_UPLOAD_LIMIT=64*1024*1024)
         with connect() as db:
-            for table in ("account_calendars","character_claims","claim_requests","armory_cache","web_sessions","admin_mfa","security_audit","upload_budget","discord_raid_posts","discord_baseline","discord_seen","discord_config","raid_role_visibility","guild_view_data","guild_view_visibility","item_tooltips","item_catalog","ginvite_crafters","recipe_visibility","recipe_catalog","ginvite_rosters","ginvite_visibility","personal_feeds","hidden_events","members","guild_keys","guilds","users","attempts","snapshots"):
+            for table in ("account_calendars","character_claims","claim_requests","armory_attempt","armory_cache","passkey_challenges","passkeys","totp_enrollment","web_sessions","admin_mfa","security_audit","upload_budget","discord_raid_posts","discord_baseline","discord_seen","discord_config","raid_role_visibility","guild_view_data","guild_view_visibility","item_tooltips","item_catalog","ginvite_crafters","recipe_visibility","recipe_catalog","ginvite_rosters","ginvite_visibility","personal_feeds","hidden_events","members","guild_keys","guilds","users","attempts","snapshots"):
                 db.execute("DELETE FROM "+table)
             db.execute("INSERT INTO users(id,username,password,admin) VALUES (1,'leader',?,1)",(generate_password_hash("test-password-123"),))
             db.execute("INSERT INTO guilds(id,realm,name,owner,approved,visibility,calendar,names,statuses) VALUES ('g1','Forever','Guild A',1,1,'public',1,1,1)")
@@ -292,29 +292,70 @@ class SecurityRegressionTests(PortalTest):
         other=app.test_client()
         other.set_cookie("session",cookie.value)
         self.assertEqual(other.get("/dashboard").status_code,403)
-    def test_admin_totp_enrollment_and_replay(self):
-        from security import totp
-        app.config["ADMIN_MFA_REQUIRED"]=True
-        self.addCleanup(app.config.update,ADMIN_MFA_REQUIRED=False)
-        self.c.get("/login")
+    def security_post(self,path,**data):
         with self.c.session_transaction() as s:csrf=s["csrf"]
-        response=self.c.post("/login",data=dict(csrf=csrf,username="leader",password="test-password-123"))
-        self.assertTrue(response.location.endswith("/mfa"))
+        return self.c.post(path,data=dict(csrf=csrf,**data))
+    def test_optional_totp_enrollment_and_replay(self):
+        from security import totp
+        self.login()
+        self.assertEqual(self.c.get("/dashboard").status_code,200)
+        self.c.get("/account")
+        self.assertEqual(self.security_post("/account/totp/start",password="test-password-123").status_code,302)
+        with connect() as db:secret=db.execute("SELECT secret FROM totp_enrollment WHERE user_id=1").fetchone()[0]
+        step=int(time.time())//30
+        self.assertEqual(self.security_post("/account/totp/enable",password="test-password-123",code="invalid").status_code,403)
+        self.assertEqual(self.security_post("/account/totp/enable",password="test-password-123",code=totp(secret,step-1)).status_code,302)
+        self.assertEqual(self.c.get("/dashboard").status_code,403)
+        self.login()
         self.assertEqual(self.c.get("/dashboard").status_code,403)
         self.c.get("/mfa")
-        with connect() as db:secret=db.execute("SELECT value FROM portal_config WHERE name='mfa_pending:1'").fetchone()[0]
-        with self.c.session_transaction() as s:csrf=s["csrf"]
-        self.assertEqual(self.c.post("/mfa",data=dict(csrf=csrf,code="invalid")).status_code,403)
-        code=totp(secret,int(time.time())//30)
-        self.assertEqual(self.c.post("/mfa",data=dict(csrf=csrf,code=code)).status_code,302)
+        code=totp(secret,step)
+        self.assertEqual(self.security_post("/mfa",code=code).status_code,302)
         self.assertEqual(self.c.get("/dashboard").status_code,200)
-        self.assertEqual(self.c.get("/security-audit").status_code,200)
-        self.c.get("/login")
-        with self.c.session_transaction() as s:csrf=s["csrf"]
-        self.c.post("/login",data=dict(csrf=csrf,username="leader",password="test-password-123"))
+        self.login()
         self.c.get("/mfa")
-        with self.c.session_transaction() as s:csrf=s["csrf"]
-        self.assertEqual(self.c.post("/mfa",data=dict(csrf=csrf,code=code)).status_code,403)
+        self.assertEqual(self.security_post("/mfa",code=code).status_code,403)
+    def test_totp_disable_requires_password_and_code(self):
+        from security import totp,new_secret
+        self.login()
+        self.c.get("/account")
+        secret=new_secret()
+        with connect() as db:db.execute("INSERT INTO admin_mfa(user_id,secret) VALUES (1,?)",(secret,))
+        code=totp(secret,int(time.time())//30)
+        self.assertEqual(self.security_post("/account/totp/disable",password="wrong",code=code).status_code,403)
+        self.assertEqual(self.security_post("/account/totp/disable",password="test-password-123",code="000000bad").status_code,403)
+        self.assertEqual(self.security_post("/account/totp/disable",password="test-password-123",code=code).status_code,302)
+        self.login()
+        self.assertEqual(self.c.get("/dashboard").status_code,200)
+    def test_passkey_challenge_is_single_use_and_origin_bound(self):
+        path="/login/passkey/start"
+        origin="https://guildsync.motrish.de"
+        html=self.c.get("/login",base_url="https://wrong.example").get_data(as_text=True)
+        csrf=re.search(r'name="csrf" value="([^"]+)"',html).group(1)
+        self.assertEqual(self.c.post(path,data={"csrf":csrf},base_url="https://wrong.example").status_code,400)
+        client=app.test_client()
+        html=client.get("/login",base_url=origin).get_data(as_text=True)
+        csrf=re.search(r'name="csrf" value="([^"]+)"',html).group(1)
+        res=client.post(path,data={"csrf":csrf},base_url=origin)
+        self.assertEqual(res.status_code,200)
+        self.assertEqual(res.json["rpId"],"guildsync.motrish.de")
+        self.assertEqual(res.json["userVerification"],"required")
+        with connect() as db:self.assertEqual(db.execute("SELECT count(*) FROM passkey_challenges").fetchone()[0],1)
+        payload={"csrf":csrf,"credential":"{}"}
+        finish="/login/passkey/finish"
+        self.assertEqual(client.post(finish,data=payload,base_url=origin).status_code,400)
+        self.assertEqual(client.post(finish,data=payload,base_url=origin).status_code,403)
+        with connect() as db:self.assertEqual(db.execute("SELECT count(*) FROM passkey_challenges").fetchone()[0],0)
+    def test_passkey_registration_requires_session_and_password(self):
+        origin="https://guildsync.motrish.de"
+        html=self.c.get("/login",base_url=origin).get_data(as_text=True)
+        csrf=re.search(r'name="csrf" value="([^"]+)"',html).group(1)
+        self.assertEqual(self.c.post("/account/passkeys/start",data={"csrf":csrf,"password":"test-password-123"},base_url=origin).status_code,403)
+        self.assertEqual(self.c.post("/login",data=dict(csrf=csrf,username="leader",password="test-password-123"),base_url=origin).status_code,302)
+        html=self.c.get("/account",base_url=origin).get_data(as_text=True)
+        csrf=re.search(r'name="csrf" value="([^"]+)"',html).group(1)
+        self.assertEqual(self.c.post("/account/passkeys/start",data={"csrf":csrf,"password":"bad"},base_url=origin).status_code,403)
+        self.assertEqual(self.c.post("/account/passkeys/start",data={"csrf":csrf,"password":"test-password-123"},base_url=origin).status_code,200)
     def test_quota_rolls_back(self):
         app.config["GUILD_STORAGE_LIMIT"]=1
         self.assertEqual(self.upload().status_code,413)
