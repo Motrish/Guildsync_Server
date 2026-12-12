@@ -96,3 +96,32 @@ Discord loot embeds now link to the German Forever Wowhead item page and show th
 
 
 The health endpoint verifies that the SQLite database and required tables are readable before reporting success. Discord raid posts are reconciled on startup and at least every ten minutes while configured: if a tracked message was deleted, the bot recreates it even when the event itself did not change. Loot attachments are closed even when sending fails or permissions change.
+
+
+## Security update / migration
+
+Existing web sessions are invalidated once. Platform administrators must enroll a TOTP authenticator after successful password login. Use a time-based 6-digit code (SHA-1, 30 seconds), enter the displayed secret manually, and store the seed securely. Lost authenticator recovery requires access to the Docker host: `docker compose exec guildsync python app.py reset-admin-mfa USERNAME`. This revokes all sessions and requires re-enrollment; there is no remote bypass. TOTP seeds are in the protected SQLite database and backups. Security logs (last 200 events visible to administrators under Account) contain actor, action, guild ID and time, no passwords or tokens; retention 90 days / 100,000 rows.
+
+API limits: 600 requests/min/IP, 60/min/upload key, 12 writes/min/key, 60 writes/min/guild, 64 MiB uploaded/guild/UTC day, 16 MiB persisted imported data/guild and at most 5,000 crafter records. Existing over-quota data is not deleted. A rejected upload rolls back its changes. Discord lookup queue: 16 pending globally and 12 lookups/min/guild, at most three new event and three loot messages per guild per polling cycle; unsent entries are retried from the stored snapshot while present.
+
+The containers now use read-only root filesystems, drop Linux capabilities, prohibit privilege escalation, limit CPU/memory/PIDs and use an isolated temporary filesystem. For compatibility the existing published port is preserved. Set `GUILDWATCH_BIND_ADDRESS=127.0.0.1` for a host-local reverse proxy, or use a restricted private interface/network for a remote reverse proxy; block external access to port 8080. Set `GUILDWATCH_TRUSTED_HOSTS=guildsync.motrish.de,guild.watch,127.0.0.1,localhost` to match actual hostnames including internal health probes. Enable proxy trust only behind a trusted proxy that overwrites forwarding headers. Keep database and backups private. Calendar URL tokens should be redacted in upstream proxy access logs.
+
+### Signed automatic updates (mandatory after security upgrade)
+
+The first hardened server/client version must be installed from a separately trusted checkout or artifact. Stop the old updater before this one-time transition. The new server updater requires BOTH successful push CI and a detached RSA/SHA-256 approval signature for the exact commit. The desktop updater requires a detached RSA/SHA-256 signature binding repository, release tag, asset filename and content hash. No private signing key is stored in GitHub or shipped to clients.
+
+On a separate trusted signing workstation (not the Docker host or repository), create the signing key:
+
+```bash
+umask 077
+openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -aes-256-cbc -out guildwatch-signing-private.pem
+openssl pkey -in guildwatch-signing-private.pem -pubout -out guildwatch-update-public.pem
+```
+
+Transfer only the public key independently to the root-owned server state directory as `/var/lib/guildsync-auto-update/update-public.pem` (root:root, 0644; parent 0700) and each Windows user's `%LOCALAPPDATA%/Guildsync/update-public.pem`. Verify its fingerprint out of band. Keep the encrypted private key offline. After reviewing the exact artifact/commit and confirming CI, use the trusted copy of `scripts/sign-release.sh PRIVATE_PEM Server COMMIT_SHA` or `scripts/sign-release.sh PRIVATE_PEM Sync|Addon AUTO_RELEASE_TAG` on the signing workstation with authenticated gh CLI. Do not sign an unreviewed download. The script uploads only the detached signature, never the private key. The deployed updater automatically checks and installs approved versions; unsigned releases are not installed. Signing is a manual independent approval, not a fully automated signing service. Key rotation requires independent redistribution of the new public key. If the key or GitHub account is compromised, disable auto-updates immediately and rotate trust manually.
+
+The server checks current main, so approve the latest successful main commit, not a stale commit. The original server updater cannot verify signatures; disable it before bootstrapping the security version. Review and manually install the initial hardened desktop binary; an older updater cannot enforce signatures either.
+
+GitHub's dependency-review API is not enabled/available for this repository (HTTP 403 on the first run). The strict pip-audit check of the resolved production dependency graph remains a mandatory CI gate instead. The security update upgrades Flask and Pillow following the initial vulnerability scan.
+
+Web and Discord bot containers use separate bridge networks with outbound connectivity; only the web service publishes a port. Logs are rotated. CI starts a hardened container and checks health, non-root UID and read-only root filesystem. SQLite connections close deterministically on leaving a transaction context.

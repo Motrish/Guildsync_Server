@@ -3,7 +3,7 @@ set -euo pipefail
 [[ $EUID -eq 0 ]] || { echo "Run as root on the Docker host."; exit 1; }
 repo=$(cd -- "$(dirname -- "$(realpath "$0")")/.." && pwd -P)
 [[ "$repo" =~ ^/[A-Za-z0-9._/-]+$ ]] || { echo "Use a repository path without spaces or special characters."; exit 1; }
-for cmd in git docker python3 flock systemctl; do command -v "$cmd" >/dev/null || { echo "Missing command: $cmd"; exit 1; }; done
+for cmd in git docker python3 flock systemctl curl openssl; do command -v "$cmd" >/dev/null || { echo "Missing command: $cmd"; exit 1; }; done
 cd "$repo"
 [[ "$(git branch --show-current)" == main ]] || { echo "Checkout main first."; exit 1; }
 [[ "$(stat -c %u "$repo")" == 0 && "$(stat -c %u "$repo/.git")" == 0 ]] || { echo "Use a root-owned production checkout."; exit 1; }
@@ -38,6 +38,7 @@ Unit=guildsync-auto-update.service
 [Install]
 WantedBy=timers.target
 EOF
+[[ -f /var/lib/guildsync-auto-update/update-public.pem ]] || { echo "Install the independently provisioned public key before enabling the timer."; exit 1; }
 systemctl daemon-reload
 systemctl enable --now guildsync-auto-update.timer
 echo "Auto-update enabled. Logs: journalctl -u guildsync-auto-update.service -f"

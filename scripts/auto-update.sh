@@ -46,6 +46,21 @@ then
   log "Commit $candidate has no confirmed successful CI; skipping."
   exit 0
 fi
+# The public key is provisioned out of band and never updated from the checkout.
+[[ "$candidate" =~ ^[0-9a-f]{40}$ ]] || die "Invalid candidate commit."
+key="$state/update-public.pem"
+[[ -f "$key" && ! -L "$key" ]] || die "Trusted update public key missing; refusing unsigned update."
+signature_dir=$(mktemp -d "$state/verify-XXXXXXXX")
+trap 'rm -rf -- "$signature_dir"' EXIT
+printf 'Guildwatch_Server\n%s\n' "$candidate" > "$signature_dir/manifest"
+if ! curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --max-time 20 --max-filesize 16384 \
+  "https://github.com/Motrish/Guildwatch_Server/releases/download/approved-$candidate/server.sig" -o "$signature_dir/server.sig"; then
+  log "No signed approval for $candidate; skipping."
+  exit 0
+fi
+if ! openssl dgst -sha256 -verify "$key" -signature "$signature_dir/server.sig" "$signature_dir/manifest" >/dev/null; then
+  die "Invalid release approval signature."
+fi
 compose=(docker compose --profile discord)
 services=(guildsync)
 [[ -n "$("${compose[@]}" ps --status running -q guildsync)" ]] || die "Web service not running; initial deployment must be manual."
@@ -116,7 +131,7 @@ rollback(){
   log "Previous version restored; database backup retained."
 }
 log "Deploying $candidate after successful CI."
-if ! git -c merge.autoStash=false merge --ff-only "$candidate"; then die "Fast-forward failed."; fi
+if ! git -c core.hooksPath=/dev/null -c merge.autoStash=false merge --ff-only "$candidate"; then die "Fast-forward failed."; fi
 if "${compose[@]}" build "${services[@]}" && "${compose[@]}" up -d --no-build --force-recreate "${services[@]}" && healthy; then
   rm -f "$state/failed"
   # Retain recent consistent backups; never touch .env or Docker volumes.

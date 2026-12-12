@@ -8,6 +8,7 @@ import re
 import secrets
 import sqlite3
 import time
+from security import SCHEMA as SECURITY_SCHEMA, audit, new_secret, consume, charge, quota
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from flask import Blueprint, abort, flash, g, jsonify, redirect, render_template, request, session, url_for, Response
 from werkzeug.security import generate_password_hash, check_password_hash
@@ -62,12 +63,48 @@ def install(app, connect, valid):
         """)
         initialize_assets(db)
         db.executescript(DISCORD_SCHEMA)
+        db.executescript(SECURITY_SCHEMA)
         db.execute("INSERT OR IGNORE INTO portal_config VALUES ('session_secret',?)",(secrets.token_hex(32),))
         for realm,name in db.execute("SELECT realm,guild FROM snapshots").fetchall():
             db.execute("INSERT OR IGNORE INTO guilds(id,realm,name) VALUES (?,?,?)",(secrets.token_urlsafe(15),realm,name))
         app.secret_key = db.execute("SELECT value FROM portal_config WHERE name='session_secret'").fetchone()[0]
     app.config.update(SESSION_COOKIE_HTTPONLY=True,SESSION_COOKIE_SECURE=True,SESSION_COOKIE_SAMESITE="Lax",PERMANENT_SESSION_LIFETIME=dt.timedelta(hours=12))
 
+    app.config.setdefault("ADMIN_MFA_REQUIRED",True)
+    app.config.setdefault("GUILD_STORAGE_LIMIT",16*1024*1024)
+    app.config.setdefault("GUILD_DAILY_UPLOAD_LIMIT",64*1024*1024)
+    def session_record(db,verified=True):
+        sid=session.get("sid")
+        if not isinstance(sid,str) or len(sid)>100:return None
+        db.row_factory=sqlite3.Row
+        row=db.execute("SELECT u.*,s.verified,s.credential FROM web_sessions s JOIN users u ON u.id=s.user_id WHERE s.digest=? AND s.expires>?",(digest(sid),int(time.time()))).fetchone()
+        if not row or row["credential"]!=digest(row["password"]) or (verified and not row["verified"]):return None
+        if verified and row["admin"] and app.config["ADMIN_MFA_REQUIRED"] and not db.execute("SELECT 1 FROM admin_mfa WHERE user_id=?",(row["id"],)).fetchone():return None
+        return row
+    def begin_login(uid,password_hash,admin):
+        sid=secrets.token_urlsafe(32)
+        pending=bool(admin and app.config["ADMIN_MFA_REQUIRED"])
+        with connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            current=db.execute("SELECT password,admin FROM users WHERE id=?",(uid,)).fetchone()
+            if not current or current[0]!=password_hash or current[1]!=admin:abort(403)
+            db.execute("DELETE FROM web_sessions WHERE expires<=?",(int(time.time()),))
+            if session.get("sid"):db.execute("DELETE FROM web_sessions WHERE digest=?",(digest(session["sid"]),))
+            db.execute("INSERT INTO web_sessions VALUES (?,?,?,?,?)",(digest(sid),uid,int(time.time())+(600 if pending else 43200),int(not pending),digest(password_hash)))
+            audit(db,uid,"login.password" if pending else "login.success")
+        session.clear();session["sid"]=sid;session.permanent=True
+        return redirect(url_for("portal.mfa" if pending else "portal.dashboard"))
+    def write_user(db):
+        db.execute("BEGIN IMMEDIATE")
+        user=session_record(db)
+        if not user:abort(403)
+        return user
+    def write_owner(db,gid,action,admin_only=False):
+        user=write_user(db)
+        obj=db.execute("SELECT * FROM guilds WHERE id=?",(gid,)).fetchone()
+        if not obj or (not user["admin"] and (admin_only or obj["owner"]!=user["id"])):abort(404)
+        audit(db,user["id"],action,gid)
+        return obj
     def rows(sql, params=()):
         with connect() as db:
             db.row_factory=sqlite3.Row
@@ -116,10 +153,7 @@ def install(app, connect, valid):
         return username,password
     @app.before_request
     def load_user():
-        g.user=one("SELECT id,username,admin,password FROM users WHERE id=?",(session.get("uid"),)) if session.get("uid") else None
-        if g.user and session.get("credential") != digest(g.user["password"]):
-            session.clear()
-            g.user=None
+        with connect() as db:g.user=session_record(db) if session.get("sid") else None
         if request.method=="POST" and not request.path.startswith("/api/"):
             token=session.get("csrf","")
             if not token or not hmac.compare_digest(token,request.form.get("csrf","")): abort(400,"Ungültiges Formular.")
@@ -129,6 +163,7 @@ def install(app, connect, valid):
         return dict(guild_nav=guild_nav,csrf=session["csrf"],user=({k:g.user[k] for k in ("id","username","admin")} if g.user else None))
     @app.after_request
     def headers(response):
+        if request.is_secure:response.headers["Strict-Transport-Security"]="max-age=31536000"
         response.headers["X-Content-Type-Options"]="nosniff"
         response.headers["X-Frame-Options"]="DENY"
         response.headers["Referrer-Policy"]="no-referrer"
@@ -190,10 +225,7 @@ def install(app, connect, valid):
                 if db.execute("SELECT id FROM users WHERE admin=1").fetchone(): abort(409)
                 if not db.execute("DELETE FROM portal_config WHERE name='setup_token' AND value=?",(digest(token),)).rowcount: abort(403)
                 uid=db.execute("INSERT INTO users(username,password,admin) VALUES (?,?,1)",(username,generate_password_hash(password))).lastrowid
-            session.clear()
-            session["uid"]=uid
-            session["credential"]=digest(one("SELECT password FROM users WHERE id=?",(uid,))["password"])
-            return redirect(url_for("portal.dashboard"))
+            return begin_login(uid,one("SELECT password FROM users WHERE id=?",(uid,))["password"],1)
         return render_template("portal.html",view="setup")
     @bp.route("/register",methods=["GET","POST"])
     def register():
@@ -206,28 +238,60 @@ def install(app, connect, valid):
                     uid=db.execute("INSERT INTO users(username,password) VALUES (?,?)",(username,generate_password_hash(password))).lastrowid
             except sqlite3.IntegrityError:
                 abort(409,"Benutzername bereits vergeben.")
-            session.clear()
-            session["uid"]=uid
-            session["credential"]=digest(one("SELECT password FROM users WHERE id=?",(uid,))["password"])
-            return redirect(url_for("portal.dashboard"))
+            return begin_login(uid,one("SELECT password FROM users WHERE id=?",(uid,))["password"],0)
         return render_template("portal.html",view="register")
     @bp.route("/login",methods=["GET","POST"])
     def login():
         if request.method=="POST":
             username=request.form.get("username","").strip()[:48]
             password=request.form.get("password","")
-            rate("login:"+username.casefold())
-            rate("login-ip:"+str(request.remote_addr),100,900)
+            rate("login-ip:"+str(request.remote_addr),40,900)
+            rate("login-pair:"+str(request.remote_addr)+":"+digest(username.casefold()),8,900)
             u=one("SELECT * FROM users WHERE username=?",(username,))
             if not u or len(password)>128 or not check_password_hash(u["password"],password):
                 flash("Anmeldung fehlgeschlagen.")
             else:
-                session.clear()
-                session["uid"]=u["id"]
-                session["credential"]=digest(u["password"])
-                session.permanent=True
-                return redirect(url_for("portal.dashboard"))
+                return begin_login(u["id"],u["password"],u["admin"])
         return render_template("portal.html",view="login")
+    @bp.route("/mfa",methods=["GET","POST"])
+    def mfa():
+        with connect() as db:pending=session_record(db,False)
+        if not pending or pending["verified"] or not pending["admin"]:abort(403)
+        uid=pending["id"]
+        row=one("SELECT secret FROM admin_mfa WHERE user_id=?",(uid,))
+        if not row:
+            with connect() as db:
+                db.execute("BEGIN IMMEDIATE")
+                current=session_record(db,False)
+                if not current or current["id"]!=uid or current["verified"]:abort(403)
+                db.execute("INSERT OR IGNORE INTO portal_config VALUES (?,?)",("mfa_pending:"+str(uid),new_secret()))
+            secret=one("SELECT value FROM portal_config WHERE name=?",("mfa_pending:"+str(uid),))["value"]
+        else:secret=row["secret"]
+        if request.method=="POST":
+            rate("mfa:"+str(uid),8,600)
+            with connect() as db:
+                db.execute("BEGIN IMMEDIATE")
+                current=session_record(db,False)
+                if not current or current["id"]!=uid or current["verified"]:abort(403)
+                configured=db.execute("SELECT secret FROM admin_mfa WHERE user_id=?",(uid,)).fetchone()
+                if not configured:
+                    expected=db.execute("SELECT value FROM portal_config WHERE name=?",("mfa_pending:"+str(uid),)).fetchone()
+                    if not expected or expected[0]!=secret:abort(409)
+                    db.execute("INSERT INTO admin_mfa(user_id,secret) VALUES (?,?)",(uid,secret))
+                elif configured[0]!=secret:abort(409)
+                if not consume(db,uid,secret,request.form.get("code","")):abort(403,"Ungültiger oder bereits verwendeter Code.")
+                db.execute("DELETE FROM portal_config WHERE name=?",("mfa_pending:"+str(uid),))
+                db.execute("DELETE FROM web_sessions WHERE digest=?",(digest(session["sid"]),))
+                sid=secrets.token_urlsafe(32)
+                db.execute("INSERT INTO web_sessions VALUES (?,?,?,?,?)",(digest(sid),uid,int(time.time())+43200,1,digest(current["password"])))
+                audit(db,uid,"mfa.verify" if configured else "mfa.enroll")
+            session.clear();session["sid"]=sid;session.permanent=True
+            return redirect(url_for("portal.dashboard"))
+        return render_template("portal.html",view="mfa",enroll=not row,mfa_secret=secret if not row else "")
+    @bp.get("/security-audit")
+    def security_audit():
+        if not g.user or not g.user["admin"]:abort(404)
+        return render_template("portal.html",view="security-audit",audit_rows=rows("SELECT stamp,actor,action,guild_id FROM security_audit ORDER BY id DESC LIMIT 200"))
     @bp.route("/account",methods=["GET","POST"])
     def account():
         require_login()
@@ -238,12 +302,20 @@ def install(app, connect, valid):
             if len(old)>128 or not check_password_hash(g.user["password"],old) or not 12<=len(password)<=128: abort(400,"Passwort ungültig.")
             hashed=generate_password_hash(password)
             with connect() as db:
-                db.execute("UPDATE users SET password=? WHERE id=?",(hashed,g.user["id"]))
+                current=write_user(db)
+                if current["password"]!=g.user["password"]:abort(409)
+                db.execute("UPDATE users SET password=? WHERE id=?",(hashed,current["id"]))
+                db.execute("DELETE FROM web_sessions WHERE user_id=?",(current["id"],))
+                audit(db,current["id"],"password.change")
             session.clear()
             return redirect(url_for("portal.login"))
         return render_template("portal.html",view="account",feeds=rows("SELECT p.digest,p.character,g.name FROM personal_feeds p JOIN guilds g ON p.guild_id=g.id WHERE p.user_id=?",(g.user["id"],)))
     @bp.post("/logout")
     def logout():
+        with connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if session.get("sid"):db.execute("DELETE FROM web_sessions WHERE digest=?",(digest(session["sid"]),))
+            if g.user:audit(db,g.user["id"],"logout")
         session.clear()
         return redirect(url_for("portal.home"))
     @bp.get("/dashboard")
@@ -262,7 +334,9 @@ def install(app, connect, valid):
         gid=secrets.token_urlsafe(15)
         try:
             with connect() as db:
-                db.execute("INSERT INTO guilds(id,realm,name,owner,approved) VALUES (?,?,?,?,?)",(gid,realm,name,g.user["id"],int(g.user["admin"])))
+                current=write_user(db)
+                db.execute("INSERT INTO guilds(id,realm,name,owner,approved) VALUES (?,?,?,?,?)",(gid,realm,name,current["id"],int(current["admin"])))
+                audit(db,current["id"],"guild.create",gid)
         except sqlite3.IntegrityError:
             abort(409,"Gilde existiert bereits. Bitte Plattformadministrator kontaktieren.")
         return redirect(url_for("portal.settings",gid=gid))
@@ -274,7 +348,9 @@ def install(app, connect, valid):
         u=one("SELECT id FROM users WHERE username=?",(username,))
         if not u: abort(400,"Unbekannter Benutzer.")
         with connect() as db:
+            write_owner(db,gid,"guild.approve",True)
             db.execute("UPDATE guilds SET approved=1,owner=? WHERE id=?",(u["id"],gid))
+            db.execute("DELETE FROM personal_feeds WHERE guild_id=?",(gid,))
             db.execute("UPDATE guild_keys SET revoked=1 WHERE guild_id=?",(gid,))
             db.execute("UPDATE discord_config SET enabled=0 WHERE guild_id=?",(gid,))
         return redirect(url_for("portal.settings",gid=gid))
@@ -348,6 +424,7 @@ def install(app, connect, valid):
             if not snowflake(server_id,False):abort(400,"Ungültige Discord-Server-ID.")
             try:
                 with connect() as db:
+                    write_owner(db,gid,"discord.bind",True)
                     old=db.execute("SELECT server_id FROM discord_config WHERE guild_id=?",(gid,)).fetchone()
                     if not old:
                         db.execute("INSERT INTO discord_config(guild_id,server_id) VALUES (?,?)",(gid,server_id))
@@ -359,6 +436,8 @@ def install(app, connect, valid):
             if not all(snowflake(k) for k in channels):abort(400,"Ungültige Discord-Kanal-ID.")
             flags=[int(k in request.form) for k in ("enabled","event_news","loot_news","participant_names")]
             with connect() as db:
+                current=write_owner(db,gid,"discord.settings")
+                if not current["approved"]:abort(403)
                 if not db.execute("UPDATE discord_config SET news_channel=?,raid_channel=?,recipe_channel=?,enabled=?,event_news=?,loot_news=?,participant_names=? WHERE guild_id=?",(*channels,*flags,gid)).rowcount:abort(400,"Discord-Server zuerst durch Plattformadministrator zuordnen.")
         flash("Discord-Einstellungen gespeichert.")
         return redirect(url_for("portal.settings",gid=gid))
@@ -366,6 +445,7 @@ def install(app, connect, valid):
     def module_settings(gid):
         manage(gid)
         with connect() as db:
+            write_owner(db,gid,"module.settings")
             if request.form.get("delete") in MODULES:
                 module=request.form["delete"]
                 db.execute("DELETE FROM guild_view_data WHERE guild_id=? AND module=?",(gid,module))
@@ -426,7 +506,8 @@ def install(app, connect, valid):
     def recipe_settings(gid):
         manage(gid)
         with connect() as db:
-            db.execute("INSERT INTO recipe_visibility VALUES (?,?) ON CONFLICT(guild_id) DO UPDATE SET visible=excluded.visible",(gid,int("visible" in request.form)))
+            write_owner(db,gid,"recipe.settings")
+            db.execute("INSERT INTO recipe_visibility VALUES (?,?) ON CONFLICT(guild_id) DO UPDATE SET visible=excluded.visible",(gid,int("visible" in request.form and request.form.get("delete")!="1")))
             if request.form.get("delete")=="1":
                 db.execute("DELETE FROM ginvite_crafters WHERE guild_id=?",(gid,))
         return redirect(url_for("portal.settings",gid=gid))
@@ -461,9 +542,11 @@ def install(app, connect, valid):
     def roster_settings(gid):
         manage(gid)
         with connect() as db:
-            db.execute("INSERT INTO ginvite_visibility VALUES (?,?) ON CONFLICT(guild_id) DO UPDATE SET visible=excluded.visible",(gid,int("visible" in request.form)))
+            write_owner(db,gid,"roster.settings")
+            db.execute("INSERT INTO ginvite_visibility VALUES (?,?) ON CONFLICT(guild_id) DO UPDATE SET visible=excluded.visible",(gid,int("visible" in request.form and request.form.get("delete")!="1")))
             if request.form.get("delete")=="1":
                 db.execute("DELETE FROM ginvite_rosters WHERE guild_id=?",(gid,))
+                db.execute("UPDATE snapshots SET payload=json_remove(payload,'$.guildMembers') WHERE (realm,guild)=(SELECT realm,name FROM guilds WHERE id=?)",(gid,))
         return redirect(url_for("portal.settings",gid=gid))
     @bp.get("/guild/<gid>/month")
     def month_page(gid):
@@ -499,6 +582,7 @@ def install(app, connect, valid):
             except (ZoneInfoNotFoundError,ValueError): abort(400,"Ungültige Zeitzone.")
             flags=[int(k in request.form) for k in ("description","names","counts","classes","statuses","levels","history","calendar")]
             with connect() as db:
+                write_owner(db,gid,"guild.settings")
                 db.execute("INSERT INTO raid_role_visibility VALUES (?,?) ON CONFLICT(guild_id) DO UPDATE SET visible=excluded.visible",(gid,int("raidroles" in request.form)))
                 db.execute("UPDATE guilds SET visibility=?,timezone=?,description=?,names=?,counts=?,classes=?,statuses=?,levels=?,history=?,calendar=? WHERE id=?",(visibility,timezone,*flags,gid))
             flash("Einstellungen gespeichert.")
@@ -513,12 +597,16 @@ def install(app, connect, valid):
         label=request.form.get("label","").strip()[:80] or kind
         token={"upload":"gsu_","viewer":"gsv_","calendar":"gsc_"}[kind]+secrets.token_urlsafe(32)
         with connect() as db:
+            current=write_owner(db,gid,"key.create")
+            if not current["approved"]:abort(403)
+            if db.execute("SELECT count(*) FROM guild_keys WHERE guild_id=? AND revoked=0",(gid,)).fetchone()[0]>=100:abort(429,"Zu viele aktive Schlüssel.")
             db.execute("INSERT INTO guild_keys(guild_id,digest,kind,label,created) VALUES (?,?,?,?,?)",(gid,digest(token),kind,label,int(time.time())))
         return render_template("portal.html",view="key",guild=obj,token=token,kind=kind)
     @bp.post("/guild/<gid>/keys/<int:kid>/revoke")
     def revoke(gid,kid):
         manage(gid)
         with connect() as db:
+            write_owner(db,gid,"key.revoke")
             db.execute("UPDATE guild_keys SET revoked=1 WHERE guild_id=? AND id=?",(gid,kid))
         return redirect(url_for("portal.settings",gid=gid))
     @bp.post("/join")
@@ -528,6 +616,8 @@ def install(app, connect, valid):
         k=key_for(request.form.get("key",""),"viewer")
         if not k: abort(403)
         with connect() as db:
+            current=write_user(db)
+            if not db.execute("SELECT 1 FROM guild_keys k JOIN guilds g ON g.id=k.guild_id WHERE k.id=? AND k.revoked=0 AND k.kind='viewer' AND g.approved=1",(k["id"],)).fetchone():abort(403)
             db.execute("INSERT INTO members VALUES (?,?,?) ON CONFLICT(guild_id,user_id) DO UPDATE SET key_id=excluded.key_id",(k["guild_id"],g.user["id"],k["id"]))
             db.execute("UPDATE guild_keys SET used=? WHERE id=?",(int(time.time()),k["id"]))
         return redirect(url_for("portal.guild_page",gid=k["guild_id"]))
@@ -537,6 +627,7 @@ def install(app, connect, valid):
         eid=request.form.get("event_id","")
         if eid not in {e["id"] for e in snapshot(obj,True)["events"]}: abort(404)
         with connect() as db:
+            write_owner(db,gid,"event.visibility")
             if request.form.get("hidden")=="1":
                 db.execute("INSERT OR IGNORE INTO hidden_events VALUES (?,?)",(gid,eid))
             else: db.execute("DELETE FROM hidden_events WHERE guild_id=? AND event_id=?",(gid,eid))
@@ -544,9 +635,17 @@ def install(app, connect, valid):
 
     def bearer():
         auth=request.headers.get("Authorization","")
+        rate("api-ip:"+str(request.remote_addr),600,60)
         if not auth.startswith("Bearer "): abort(401)
         k=key_for(auth[7:],"upload")
         if not k: abort(401)
+        rate("api-key:"+str(k["id"]),60,60)
+        if request.method=="POST":
+            rate("upload-key:"+str(k["id"]),12,60)
+            rate("upload-guild:"+k["guild_id"],60,60)
+            with connect() as db:
+                db.execute("BEGIN IMMEDIATE")
+                charge(db,k["guild_id"],request.content_length or app.config["MAX_CONTENT_LENGTH"],app.config["GUILD_DAILY_UPLOAD_LIMIT"])
         return k
     @bp.get("/api/v1/sync/status")
     def sync_status():
@@ -619,6 +718,7 @@ def install(app, connect, valid):
             updated_views=0
             for module,entries in views.items():
                 updated_views+=db.execute("INSERT INTO guild_view_data VALUES (?,?,?,?) ON CONFLICT(guild_id,module) DO UPDATE SET exported=excluded.exported,payload=excluded.payload WHERE excluded.exported>guild_view_data.exported",(k["guild_id"],module,stamp,json.dumps(entries,ensure_ascii=False))).rowcount
+            quota(db,k["guild_id"],app.config["GUILD_STORAGE_LIMIT"])
         return jsonify(accepted=cur.rowcount>0 or updated_crafters>0 or updated_views>0,characters=len(clean),crafters=len(crafters),updatedCrafters=updated_crafters,updatedViews=updated_views)
     @bp.post("/api/v1/sync/calendar")
     def upload():
@@ -626,6 +726,10 @@ def install(app, connect, valid):
         data=request.get_json(silent=True)
         if not valid(data): return jsonify(error="Invalid schema v1 snapshot"),400
         # Bind writes to the registered guild, never to client-controlled names.
+        data={key:data[key] for key in ("schemaVersion","guild","realm","region","ruleset","faction","exportedAt","events","guildMembers") if key in data}
+        data["events"]=[{key:e[key] for key in ("id","title","startTime","description","eventType","inviteStatus","participantsComplete","participants") if key in e} for e in data["events"]]
+        for e in data["events"]:
+            if "participants" in e:e["participants"]=[{key:p[key] for key in ("name","class","className","status","level") if key in p} for p in e["participants"]]
         incoming=realm_identity(data.get("region"),data.get("ruleset"),data.get("faction"))
         with connect() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -669,6 +773,7 @@ def install(app, connect, valid):
                         e["participantsStale"]=True
             db.execute("INSERT INTO snapshots VALUES (?,?,?,?) ON CONFLICT(realm,guild) DO UPDATE SET exported=excluded.exported,payload=excluded.payload",(storage_realm,name,data["exportedAt"],json.dumps(data,ensure_ascii=False)))
             db.execute("UPDATE guild_keys SET used=? WHERE id=?",(int(time.time()),k["id"]))
+            quota(db,k["guild_id"],app.config["GUILD_STORAGE_LIMIT"])
         return jsonify(accepted=True,events=len(data["events"]),realm=storage_realm,**realm_parts(storage_realm))
     @bp.get("/api/v1/events")
     def api_events():
@@ -728,6 +833,11 @@ def install(app, connect, valid):
         if not character or len(character)>200 or character.casefold() not in names: abort(400,"Charakter nicht in sichtbaren Teilnehmerlisten.")
         token="gsp_"+secrets.token_urlsafe(32)
         with connect() as db:
+            current=write_user(db)
+            obj=db.execute("SELECT * FROM guilds WHERE id=?",(gid,)).fetchone()
+            if not obj or not obj["approved"] or not obj["calendar"] or not obj["names"] or not obj["statuses"]:abort(404)
+            if obj["visibility"]=="private" and obj["owner"]!=current["id"] and not db.execute("SELECT 1 FROM members m JOIN guild_keys k ON k.id=m.key_id WHERE m.guild_id=? AND m.user_id=? AND k.revoked=0 AND k.kind='viewer'",(gid,current["id"])).fetchone():abort(404)
+            if db.execute("SELECT count(*) FROM personal_feeds WHERE user_id=?",(current["id"],)).fetchone()[0]>=100:abort(429)
             db.execute("INSERT INTO personal_feeds VALUES (?,?,?,?,?)",(digest(token),gid,g.user["id"],character,int(time.time())))
         return render_template("portal.html",view="key",guild=obj,token=token,kind="personal")
     @bp.get("/personal-calendar/<token>.ics")
@@ -742,6 +852,7 @@ def install(app, connect, valid):
     def personal_revoke():
         require_login()
         with connect() as db:
+            write_user(db)
             db.execute("DELETE FROM personal_feeds WHERE digest=? AND user_id=?",(request.form.get("id",""),g.user["id"]))
         return redirect(url_for("portal.account"))
     app.jinja_env.filters['role_labels']=role_labels

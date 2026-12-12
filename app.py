@@ -4,10 +4,16 @@ from flask import Flask, request, jsonify, render_template_string, abort
 
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 2 * 1024 * 1024
+if os.environ.get("GUILDWATCH_TRUSTED_HOSTS"):
+    app.config["TRUSTED_HOSTS"]=os.environ["GUILDWATCH_TRUSTED_HOSTS"].split(",")
 DB = Path(os.environ.get("GUILDSYNC_DB", "/data/calendar.db"))
 DB.parent.mkdir(parents=True, exist_ok=True)
+class ClosingConnection(sqlite3.Connection):
+    def __exit__(self,exc_type,exc_value,traceback):
+        try:return super().__exit__(exc_type,exc_value,traceback)
+        finally:self.close()
 def connect():
-    db = sqlite3.connect(DB, timeout=15)
+    db = sqlite3.connect(DB, timeout=15,factory=ClosingConnection)
     db.execute("PRAGMA foreign_keys=ON")
     return db
 with connect() as db:
@@ -51,6 +57,7 @@ def valid(data):
             dt = datetime.datetime.strptime(e["startTime"], "%Y-%m-%dT%H:%M:%S")
         except ValueError:
             return False
+        if not 1901<=dt.year<=9998:return False
         if any(not isinstance(e.get(k,""),str) or len(e.get(k,"")) > 10000 for k in ("description","eventType","inviteStatus")):
             return False
         if "participantsComplete" in e and type(e["participantsComplete"]) is not bool:
@@ -64,7 +71,7 @@ def valid(data):
                     return False
                 if any(not isinstance(p.get(k,""),str) or len(p.get(k,"")) > 100 for k in ("class","className")):
                     return False
-                if type(p.get("status")) is not int or type(p.get("level")) is not int:
+                if type(p.get("status")) is not int or not -1<=p["status"]<=8 or type(p.get("level")) is not int or not 0<=p["level"]<=100:
                     return False
     return True
 
@@ -120,5 +127,16 @@ if __name__ == '__main__':
     import sys
     if sys.argv[1:] == ['setup-token']:
         create_setup_token()
+    elif len(sys.argv)==3 and sys.argv[1]=="reset-admin-mfa":
+        from security import audit
+        with connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row=db.execute("SELECT id FROM users WHERE username=? AND admin=1",(sys.argv[2],)).fetchone()
+            if not row:raise SystemExit("Admin not found")
+            db.execute("DELETE FROM admin_mfa WHERE user_id=?",(row[0],))
+            db.execute("DELETE FROM portal_config WHERE name=?",("mfa_pending:"+str(row[0]),))
+            db.execute("DELETE FROM web_sessions WHERE user_id=?",(row[0],))
+            audit(db,row[0],"mfa.local_reset")
+        print("MFA reset; re-enrollment required.")
     else:
         app.run(host='127.0.0.1', port=8080)
