@@ -562,3 +562,12 @@ class CharacterProfileTests(PortalTest):
             self.assertEqual(db.execute("SELECT count(*) FROM bnet_characters").fetchone()[0],0)
             self.assertEqual(db.execute("SELECT count(*) FROM bnet_claims").fetchone()[0],0)
             self.assertEqual(db.execute("SELECT name FROM character_claims").fetchone()[0],"Manual")
+
+    def test_completed_quests_separate_endpoint(self):
+        from armory_v2 import clean
+        data=dict(character=dict(name="Test",surname="Mage"),in_progress=[dict(quest=dict(name="Aktiv"))],completed=dict(href="https://example.invalid"))
+        self.assertIsNone(clean("quests",data,"test-mage","eu")["completed_count"])
+        completed=dict(character=data["character"],quests=[dict(id=123,name="Erledigt"),dict(id=456)])
+        result=clean("quests/completed",completed,"test-mage","eu")
+        self.assertEqual(result["total"],2)
+        self.assertEqual(result["names"],["Erledigt","#456"])

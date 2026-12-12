@@ -5,7 +5,7 @@ from urllib.request import Request
 from urllib.error import HTTPError
 from armory import credentials, read_json, character_slug, character_matches, log
 
-SECTIONS={"statistics":"Werte","specializations":"Talente","professions":"Berufe","reputations":"Ruf","pvp-summary":"PvP","quests":"Quests","achievements":"Erfolge","collections/mounts":"Reittiere","collections/pets":"Begleiter","collections/toys":"Spielzeuge","character-media":"Charakterbild"}
+SECTIONS={"statistics":"Werte","specializations":"Talente","professions":"Berufe","reputations":"Ruf","pvp-summary":"PvP","quests":"Quests","quests/completed":"Abgeschlossene Quests","achievements":"Erfolge","collections/mounts":"Reittiere","collections/pets":"Begleiter","collections/toys":"Spielzeuge","character-media":"Charakterbild"}
 SCHEMA="""
 CREATE TABLE IF NOT EXISTS armory_visibility(guild_id TEXT PRIMARY KEY REFERENCES guilds(id),public_sections TEXT NOT NULL DEFAULT '[]');
 CREATE TABLE IF NOT EXISTS armory_sections(region TEXT,slug TEXT,section TEXT,fetched INTEGER NOT NULL,payload TEXT NOT NULL,PRIMARY KEY(region,slug,section));
@@ -94,14 +94,18 @@ def clean(section,data,slug,region):
                 result.append(dict(id=p.get("id") if type(p.get("id")) is int else 0,name=name,tier=label(t.get("tier")),skill=number(t.get("skill_points",t.get("skill"))),maximum=number(t.get("max_skill_points",t.get("max_skill"))),recipes=recipes))
         return {"professions":result}
     if section=="quests":
-        return {"active":names(data.get("in_progress")),"completed":names(data.get("completed")),"active_count":len(arr(data.get("in_progress"))),"completed_count":len(arr(data.get("completed")))}
+        return {"active":names(data.get("in_progress")),"completed":names(data.get("completed")),"active_count":len(data["in_progress"]) if isinstance(data.get("in_progress"),list) else None,"completed_count":len(data["completed"]) if isinstance(data.get("completed"),list) else None}
+    if section=="quests/completed":
+        values=data.get("quests")
+        if not isinstance(values,list):raise ValueError("Completed quests missing")
+        return {"total":len(values),"names":names(values)}
     if section=="achievements":
         return {"total":number(data.get("total_quantity")),"points":number(data.get("total_points")),"names":names([v for v in arr(data.get("achievements")) if obj(v).get("completed_timestamp")])}
     if section.startswith("collections/"):
         key=section.split("/")[1];values=arr(data.get(key))
         return {"total":len(values),"names":names(values)}
     if section=="pvp-summary":
-        return {"rows":[dict(name="Ehrenhafte Siege",value=stat_value(data.get("honorable_kills"))),dict(name="PvP-Rang",value=label(data.get("pvp_rank")) or stat_value(data.get("pvp_rank")))],"maps":[dict(name=label(obj(v).get("pvp_map")),value=stat_value(obj(v).get("match_statistics"))) for v in arr(data.get("pvp_map_statistics"),100)]}
+        return {"rows":[dict(name="Ehrenhafte Siege",value=stat_value(data.get("honorable_kills"))),dict(name="PvP-Rang",value=label(data.get("pvp_rank")) or label(obj(data.get("pvp_rank")).get("title")) or stat_value(data.get("pvp_rank")) or (str(obj(data.get("pvp_rank"))["rank"]) if number(obj(data.get("pvp_rank")).get("rank")) is not None else ""))],"maps":[dict(name=label(obj(v).get("pvp_map")),value=stat_value(obj(v).get("match_statistics"))) for v in arr(data.get("pvp_map_statistics"),100)]}
     raise ValueError("Unknown section")
 def section_data(connect,realm,name,section,testing=False):
     key=identity(realm,name)
