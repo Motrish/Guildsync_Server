@@ -2,17 +2,15 @@ import time
 
 MODULES={
     "community":("Gemeinschaft","Gildenneuigkeiten aus Ginvite"),
-    "onboarding":("Neu hier","Bekannte Beitritte; keine persönlichen Aufgabenfortschritte"),
-    "achievements":("Erfolge","Erfasste Erfolge und Bossaktivitäten"),
     "groups":("Gruppen","Gespeicherte Gruppen und Dungeonplanungen, keine Live-Gruppensuche"),
     "loot":("Raid & Loot","Erfasste Loot-Historie"),
     "wishlist":("Wunschliste","Wunschitems und bekannte Interessenten"),
-    "members":("Mitgliederaktivität","Zuletzt beobachtete Charakterdaten; kein Live-Onlinestatus"),
 }
+RETIRED_MODULES={"onboarding","achievements","members"}
 CLASSES={"WARRIOR","PALADIN","HUNTER","ROGUE","PRIEST","SHAMAN","MAGE","WARLOCK","DRUID"}
 def clean_views(value):
     if value is None:return {}
-    if not isinstance(value,dict) or not set(value)<=set(MODULES):raise ValueError("Invalid guild views")
+    if not isinstance(value,dict) or not set(value)<=(set(MODULES)|RETIRED_MODULES):raise ValueError("Invalid guild views")
     now=int(time.time())
     def string(v,maxlen):
         if not isinstance(v,str) or len(v)>maxlen or any(ord(ch)<32 for ch in v):raise ValueError("Invalid view text")
@@ -22,6 +20,7 @@ def clean_views(value):
         return v
     clean={}
     for module,entries in value.items():
+        if module in RETIRED_MODULES:continue  # Accept older clients without storing retired views.
         if not isinstance(entries,list) or len(entries)>2000:raise ValueError("Invalid module rows")
         out=[]
         for r in entries:
