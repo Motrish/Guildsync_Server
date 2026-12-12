@@ -75,7 +75,25 @@ def clean_equipment(data,slug):
         label=slot.get("name") or slot.get("type") or "–"
         q=quality.get("type")
         n=level.get("value")
-        result.append(dict(id=item["id"],name=name,slot=str(label)[:60],quality=qualities.get(q,1) if isinstance(q,str) else 1,level=n if type(n) is int and 0<n<10000 else 0))
+        lines=[]
+        def add(text):
+            if isinstance(text,str) and text and len(lines)<60:lines.append(text[:500])
+        for k in ("binding","inventory_type","item_subclass"):
+            if isinstance(v.get(k),dict):add(v[k].get("name"))
+        for k in ("armor","weapon","durability","transmog"):
+            d=v.get(k)
+            if isinstance(d,dict):
+                add(d.get("display_string"))
+                if isinstance(d.get("display"),dict):add(d["display"].get("display_string"))
+        for s in v.get("stats",[])[:40] if isinstance(v.get("stats"),list) else []:
+            if isinstance(s,dict) and isinstance(s.get("display"),dict):add(s["display"].get("display_string"))
+        for s in v.get("enchantments",[])[:20] if isinstance(v.get("enchantments"),list) else []:
+            if isinstance(s,dict):add(s.get("display_string") or s.get("name"))
+        if isinstance(v.get("set"),dict):
+            add(v["set"].get("display_string"))
+            for effect in v["set"].get("effects",[])[:20] if isinstance(v["set"].get("effects"),list) else []:
+                if isinstance(effect,dict):add(effect.get("display_string"))
+        result.append(dict(id=item["id"],name=name,slot=str(label)[:60],slotType=str(slot.get("type",""))[:40],quality=qualities.get(q,1) if isinstance(q,str) else 1,level=n if type(n) is int and 0<n<10000 else 0,tooltip=lines))
     return result
 def equipment(connect,realm,name,class_token="",testing=False):
     parts=realm.split(":")
