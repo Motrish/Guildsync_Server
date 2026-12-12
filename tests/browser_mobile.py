@@ -90,6 +90,34 @@ try:
             visit("/dashboard")
             visit("/guild/g1/settings")
             context.close()
+        # A real WebAuthn ceremony using Chromium's virtual CTAP2 authenticator.
+        origin=f"http://localhost:{server.server_port}"
+        app.config["PASSKEY_ORIGIN"]=origin
+        context=browser.new_context()
+        page=context.new_page()
+        cdp=context.new_cdp_session(page)
+        cdp.send("WebAuthn.enable")
+        auth=cdp.send("WebAuthn.addVirtualAuthenticator",{"options":{"protocol":"ctap2","transport":"internal","hasResidentKey":True,"hasUserVerification":True,"isUserVerified":True,"automaticPresenceSimulation":True}})["authenticatorId"]
+        page.goto(origin+"/login")
+        page.locator('input[name="username"]').fill("leader")
+        page.locator('input[name="password"]').fill("test-password-123")
+        page.locator('form.stack button').click()
+        page.wait_for_url("**/dashboard")
+        page.goto(origin+"/account")
+        form=page.locator("[data-passkey-register]")
+        form.locator('input[name="label"]').fill("Test authenticator")
+        form.locator('input[name="password"]').fill("test-password-123")
+        with page.expect_navigation():form.get_by_role("button",name="Passkey erstellen").click()
+        assert page.get_by_text("Test authenticator · localhost").is_visible()
+        assert len(cdp.send("WebAuthn.getCredentials",{"authenticatorId":auth})["credentials"])==1
+        with page.expect_navigation():page.locator(".desktop-nav").get_by_role("button",name="Abmelden").click()
+        page.goto(origin+"/login")
+        with page.expect_navigation():page.locator("[data-passkey-login]").click()
+        assert page.url.endswith("/dashboard")
+        page.goto(origin+"/account")
+        assert page.get_by_text("Test authenticator · localhost").is_visible()
+        cdp.send("WebAuthn.removeVirtualAuthenticator",{"authenticatorId":auth})
+        context.close()
         browser.close()
 finally:
     server.shutdown();thread.join(timeout=5)

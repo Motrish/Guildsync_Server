@@ -463,6 +463,8 @@ def install(app, connect, valid):
             with connect() as db:
                 current=write_user(db)
                 if current["password"]!=g.user["password"]:abort(409)
+                configured=db.execute("SELECT secret FROM admin_mfa WHERE user_id=?",(current["id"],)).fetchone()
+                if configured and not consume(db,current["id"],configured[0],request.form.get("code","")):abort(403,"Ungültiger Einmalcode.")
                 db.execute("UPDATE users SET password=? WHERE id=?",(hashed,current["id"]))
                 db.execute("DELETE FROM web_sessions WHERE user_id=?",(current["id"],))
                 audit(db,current["id"],"password.change")
