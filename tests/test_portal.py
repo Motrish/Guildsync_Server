@@ -17,6 +17,7 @@ class PortalTest(unittest.TestCase):
             import hashlib
             for key,kind in (("upload-key","upload"),("read-key","calendar")):
                 db.execute("INSERT INTO guild_keys(guild_id,digest,kind,label,created) VALUES ('g1',?,?,?,0)",(hashlib.sha256(key.encode()).hexdigest(),kind,kind))
+            db.execute("DELETE FROM portal_config WHERE name LIKE 'mfa_pending:%'")
         self.c=app.test_client()
         self.payload=dict(schemaVersion=1,guild="Guild A",realm="Forever",exportedAt=int(time.time()),events=[dict(id="1",title="Test raid",startTime="2099-12-11T20:00:00",description="Test",participantsComplete=True,participants=[dict(name="Testmage",status=6,level=60,**{"class":"MAGE"})])])
     def upload(self,key="upload-key",payload=None):
@@ -279,3 +280,56 @@ class PortalTest(unittest.TestCase):
         self.assertEqual(self.c.get(path).status_code,404)
 
 if __name__=="__main__": unittest.main()
+
+class SecurityRegressionTests(PortalTest):
+    # Reuse the production test fixture; exercise security controls separately.
+    def test_logout_revokes_copied_cookie(self):
+        self.login()
+        self.c.get("/dashboard")
+        cookie=self.c.get_cookie("session")
+        with self.c.session_transaction() as s:csrf=s["csrf"]
+        self.assertEqual(self.c.post("/logout",data={"csrf":csrf}).status_code,302)
+        other=app.test_client()
+        other.set_cookie("session",cookie.value)
+        self.assertEqual(other.get("/dashboard").status_code,403)
+    def test_admin_totp_enrollment_and_replay(self):
+        from security import totp
+        app.config["ADMIN_MFA_REQUIRED"]=True
+        self.addCleanup(app.config.update,ADMIN_MFA_REQUIRED=False)
+        self.c.get("/login")
+        with self.c.session_transaction() as s:csrf=s["csrf"]
+        response=self.c.post("/login",data=dict(csrf=csrf,username="leader",password="test-password-123"))
+        self.assertTrue(response.location.endswith("/mfa"))
+        self.assertEqual(self.c.get("/dashboard").status_code,403)
+        self.c.get("/mfa")
+        with connect() as db:secret=db.execute("SELECT value FROM portal_config WHERE name='mfa_pending:1'").fetchone()[0]
+        with self.c.session_transaction() as s:csrf=s["csrf"]
+        self.assertEqual(self.c.post("/mfa",data=dict(csrf=csrf,code="invalid")).status_code,403)
+        code=totp(secret,int(time.time())//30)
+        self.assertEqual(self.c.post("/mfa",data=dict(csrf=csrf,code=code)).status_code,302)
+        self.assertEqual(self.c.get("/dashboard").status_code,200)
+        self.assertEqual(self.c.get("/security-audit").status_code,200)
+        self.c.get("/login")
+        with self.c.session_transaction() as s:csrf=s["csrf"]
+        self.c.post("/login",data=dict(csrf=csrf,username="leader",password="test-password-123"))
+        self.c.get("/mfa")
+        with self.c.session_transaction() as s:csrf=s["csrf"]
+        self.assertEqual(self.c.post("/mfa",data=dict(csrf=csrf,code=code)).status_code,403)
+    def test_quota_rolls_back(self):
+        app.config["GUILD_STORAGE_LIMIT"]=1
+        self.assertEqual(self.upload().status_code,413)
+        with connect() as db:self.assertEqual(db.execute("SELECT count(*) FROM snapshots").fetchone()[0],0)
+    def test_upload_rate_limit(self):
+        for _ in range(12):self.assertEqual(self.upload().status_code,200)
+        self.assertEqual(self.upload().status_code,429)
+    def test_owner_rechecked_inside_write(self):
+        from unittest.mock import patch
+        self.login()
+        with self.c.session_transaction() as s:csrf=s["csrf"]
+        # Demote the administrator before an attempted management action.
+        with connect() as db:
+            db.execute("INSERT INTO users(id,username,password) VALUES (2,'newowner','unused')")
+            db.execute("UPDATE users SET admin=0 WHERE id=1")
+            db.execute("UPDATE guilds SET owner=2 WHERE id='g1'")
+        self.assertEqual(self.c.post("/guild/g1/keys",data=dict(csrf=csrf,kind="upload")).status_code,404)
+        with connect() as db:self.assertEqual(db.execute("SELECT count(*) FROM guild_keys").fetchone()[0],2)

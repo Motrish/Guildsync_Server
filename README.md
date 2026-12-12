@@ -96,3 +96,12 @@ Discord loot embeds now link to the German Forever Wowhead item page and show th
 
 
 The health endpoint verifies that the SQLite database and required tables are readable before reporting success. Discord raid posts are reconciled on startup and at least every ten minutes while configured: if a tracked message was deleted, the bot recreates it even when the event itself did not change. Loot attachments are closed even when sending fails or permissions change.
+
+
+## Security update / migration
+
+Existing web sessions are invalidated once. Platform administrators must enroll a TOTP authenticator after successful password login. Use a time-based 6-digit code (SHA-1, 30 seconds), enter the displayed secret manually, and store the seed securely. Lost authenticator recovery requires access to the Docker host: `docker compose exec guildsync python app.py reset-admin-mfa USERNAME`. This revokes all sessions and requires re-enrollment; there is no remote bypass. TOTP seeds are in the protected SQLite database and backups. Security logs (last 200 events visible to administrators under Account) contain actor, action, guild ID and time, no passwords or tokens; retention 90 days / 100,000 rows.
+
+API limits: 600 requests/min/IP, 60/min/upload key, 12 writes/min/key, 60 writes/min/guild, 64 MiB uploaded/guild/UTC day, 16 MiB persisted imported data/guild and at most 5,000 crafter records. Existing over-quota data is not deleted. A rejected upload rolls back its changes. Discord lookup queue: 16 pending globally and 12 lookups/min/guild, at most three new event and three loot messages per guild per polling cycle; unsent entries are retried from the stored snapshot while present.
+
+The containers now use read-only root filesystems, drop Linux capabilities, prohibit privilege escalation, limit CPU/memory/PIDs and use an isolated temporary filesystem. For compatibility the existing published port is preserved. Set `GUILDWATCH_BIND_ADDRESS=127.0.0.1` for a host-local reverse proxy, or use a restricted private interface/network for a remote reverse proxy; block external access to port 8080. Set `GUILDWATCH_TRUSTED_HOSTS=guildsync.motrish.de,guild.watch,127.0.0.1,localhost` to match actual hostnames including internal health probes. Enable proxy trust only behind a trusted proxy that overwrites forwarding headers. Keep database and backups private. Calendar URL tokens should be redacted in upstream proxy access logs.

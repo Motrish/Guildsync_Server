@@ -507,7 +507,7 @@ def install(app, connect, valid):
         manage(gid)
         with connect() as db:
             write_owner(db,gid,"recipe.settings")
-            db.execute("INSERT INTO recipe_visibility VALUES (?,?) ON CONFLICT(guild_id) DO UPDATE SET visible=excluded.visible",(gid,int("visible" in request.form)))
+            db.execute("INSERT INTO recipe_visibility VALUES (?,?) ON CONFLICT(guild_id) DO UPDATE SET visible=excluded.visible",(gid,int("visible" in request.form and request.form.get("delete")!="1")))
             if request.form.get("delete")=="1":
                 db.execute("DELETE FROM ginvite_crafters WHERE guild_id=?",(gid,))
         return redirect(url_for("portal.settings",gid=gid))
@@ -543,9 +543,10 @@ def install(app, connect, valid):
         manage(gid)
         with connect() as db:
             write_owner(db,gid,"roster.settings")
-            db.execute("INSERT INTO ginvite_visibility VALUES (?,?) ON CONFLICT(guild_id) DO UPDATE SET visible=excluded.visible",(gid,int("visible" in request.form)))
+            db.execute("INSERT INTO ginvite_visibility VALUES (?,?) ON CONFLICT(guild_id) DO UPDATE SET visible=excluded.visible",(gid,int("visible" in request.form and request.form.get("delete")!="1")))
             if request.form.get("delete")=="1":
                 db.execute("DELETE FROM ginvite_rosters WHERE guild_id=?",(gid,))
+                db.execute("UPDATE snapshots SET payload=json_remove(payload,'$.guildMembers') WHERE (realm,guild)=(SELECT realm,name FROM guilds WHERE id=?)",(gid,))
         return redirect(url_for("portal.settings",gid=gid))
     @bp.get("/guild/<gid>/month")
     def month_page(gid):
@@ -598,6 +599,7 @@ def install(app, connect, valid):
         with connect() as db:
             current=write_owner(db,gid,"key.create")
             if not current["approved"]:abort(403)
+            if db.execute("SELECT count(*) FROM guild_keys WHERE guild_id=? AND revoked=0",(gid,)).fetchone()[0]>=100:abort(429,"Zu viele aktive Schlüssel.")
             db.execute("INSERT INTO guild_keys(guild_id,digest,kind,label,created) VALUES (?,?,?,?,?)",(gid,digest(token),kind,label,int(time.time())))
         return render_template("portal.html",view="key",guild=obj,token=token,kind=kind)
     @bp.post("/guild/<gid>/keys/<int:kid>/revoke")
@@ -724,6 +726,10 @@ def install(app, connect, valid):
         data=request.get_json(silent=True)
         if not valid(data): return jsonify(error="Invalid schema v1 snapshot"),400
         # Bind writes to the registered guild, never to client-controlled names.
+        data={key:data[key] for key in ("schemaVersion","guild","realm","region","ruleset","faction","exportedAt","events","guildMembers") if key in data}
+        data["events"]=[{key:e[key] for key in ("id","title","startTime","description","eventType","inviteStatus","participantsComplete","participants") if key in e} for e in data["events"]]
+        for e in data["events"]:
+            if "participants" in e:e["participants"]=[{key:p[key] for key in ("name","class","className","status","level") if key in p} for p in e["participants"]]
         incoming=realm_identity(data.get("region"),data.get("ruleset"),data.get("faction"))
         with connect() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -831,6 +837,7 @@ def install(app, connect, valid):
             obj=db.execute("SELECT * FROM guilds WHERE id=?",(gid,)).fetchone()
             if not obj or not obj["approved"] or not obj["calendar"] or not obj["names"] or not obj["statuses"]:abort(404)
             if obj["visibility"]=="private" and obj["owner"]!=current["id"] and not db.execute("SELECT 1 FROM members m JOIN guild_keys k ON k.id=m.key_id WHERE m.guild_id=? AND m.user_id=? AND k.revoked=0 AND k.kind='viewer'",(gid,current["id"])).fetchone():abort(404)
+            if db.execute("SELECT count(*) FROM personal_feeds WHERE user_id=?",(current["id"],)).fetchone()[0]>=100:abort(429)
             db.execute("INSERT INTO personal_feeds VALUES (?,?,?,?,?)",(digest(token),gid,g.user["id"],character,int(time.time())))
         return render_template("portal.html",view="key",guild=obj,token=token,kind="personal")
     @bp.get("/personal-calendar/<token>.ics")

@@ -53,6 +53,7 @@ def valid(data):
             dt = datetime.datetime.strptime(e["startTime"], "%Y-%m-%dT%H:%M:%S")
         except ValueError:
             return False
+        if not 1901<=dt.year<=9998:return False
         if any(not isinstance(e.get(k,""),str) or len(e.get(k,"")) > 10000 for k in ("description","eventType","inviteStatus")):
             return False
         if "participantsComplete" in e and type(e["participantsComplete"]) is not bool:
@@ -66,7 +67,7 @@ def valid(data):
                     return False
                 if any(not isinstance(p.get(k,""),str) or len(p.get(k,"")) > 100 for k in ("class","className")):
                     return False
-                if type(p.get("status")) is not int or type(p.get("level")) is not int:
+                if type(p.get("status")) is not int or not -1<=p["status"]<=8 or type(p.get("level")) is not int or not 0<=p["level"]<=100:
                     return False
     return True
 

@@ -75,6 +75,8 @@ def install_assets(app,connect):
 
     # One upstream request at a time per worker, known catalog IDs only.
     fetch_lock=threading.Lock()
+    icon_lock=threading.Lock()
+    failed_icons={}
     @app.get("/assets/wow/item/<int:item_id>/tooltip")
     def wow_item_tooltip(item_id):
         if not 0<item_id<=2147483647:abort(404)
@@ -113,8 +115,8 @@ def install_assets(app,connect):
         if not known:abort(404)
         file=cache/(name+".jpg")
         if file.is_file():return send_file(file,mimetype="image/jpeg",max_age=86400)
-        if not app.testing:
-            # Cache only validated JPEG assets, never accept a caller supplied URL.
+        if not app.testing and time.monotonic()>=failed_icons.get(name,0) and icon_lock.acquire(blocking=False):
+            # Keep at most one synchronous upstream icon fetch per worker.
             try:
                 with urlopen(Request(ICON_ROOT+name+".jpg",headers={"User-Agent":"Guildsync/0.4"}),timeout=4) as response: raw=response.read(256*1024+1)
                 if 4<=len(raw)<=256*1024 and raw.startswith(b"\xff\xd8") and raw.endswith(b"\xff\xd9"):
@@ -125,6 +127,11 @@ def install_assets(app,connect):
                     os.replace(temp,file)
                     return send_file(file,mimetype="image/jpeg",max_age=86400)
             except OSError:pass
+            finally:
+                now=time.monotonic()
+                if len(failed_icons)>=2048:failed_icons.clear()
+                if not file.is_file():failed_icons[name]=now+300
+                icon_lock.release()
         return app.send_static_file("icon-fallback.svg")
     @app.template_filter("class_icon")
     def class_icon(value):
