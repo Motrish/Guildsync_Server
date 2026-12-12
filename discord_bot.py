@@ -136,6 +136,9 @@ class GuildsyncBot(discord.Client):
         self.class_icons={}
         self.board_verified={}
         self.lookup_lock=asyncio.Lock()
+        self.lookup_pending=0
+        self.guild_lookup_budget={}
+        self.news_cursor={}
         @self.tree.command(name="rezept",description="Handwerker für ein WoW-Rezept suchen")
         @app_commands.describe(suche="Rezeptname, Gegenstand oder ID")
         async def recipe(interaction:discord.Interaction,suche:str):
@@ -171,11 +174,19 @@ class GuildsyncBot(discord.Client):
         if user in self.cooldowns and now-self.cooldowns[user]<8:return False
         self.cooldowns[user]=now;return True
     async def search(self,c,query):
-        async with self.lookup_lock:
-            try:matches=await asyncio.to_thread(lookup,c,query)
-            except Exception:
-                log.exception("Recipe lookup failed")
-                return "Rezeptabfrage momentan nicht verfügbar."
+        now=time.monotonic();gid=c["guild_id"]
+        self.guild_lookup_budget={k:v for k,v in self.guild_lookup_budget.items() if now-v[0]<60}
+        start,count=self.guild_lookup_budget.get(gid,(now,0))
+        if count>=12 or self.lookup_pending>=16:return "Rezeptabfrage ausgelastet. Bitte später erneut versuchen."
+        self.guild_lookup_budget[gid]=(start,count+1)
+        self.lookup_pending+=1
+        try:
+            async with self.lookup_lock:
+                try:matches=await asyncio.to_thread(lookup,c,query)
+                except Exception:
+                    log.exception("Recipe lookup failed")
+                    return "Rezeptabfrage momentan nicht verfügbar."
+        finally:self.lookup_pending-=1
         latest=current_config(c["guild_id"])
         if not active(latest) or latest["server_id"]!=c["server_id"] or latest["recipe_channel"]!=c["recipe_channel"]:return "Rezeptabfrage wurde deaktiviert."
         return answer(matches,await asyncio.to_thread(class_map_for,one,c),self.class_icons)
@@ -256,7 +267,9 @@ class GuildsyncBot(discord.Client):
                     db.executemany("INSERT OR IGNORE INTO discord_seen VALUES (?,?,?,?)",[(gid,kind,channel_id,k) for k,_ in pairs])
                     db.execute("INSERT OR IGNORE INTO discord_baseline VALUES (?,?,?)",(gid,kind,channel_id))
                     continue
+            sent=0
             for key,e in pairs:
+                if sent>=3:break
                 if one("SELECT 1 FROM discord_seen WHERE guild_id=? AND kind=? AND channel=? AND event_key=?",(gid,kind,channel_id,key)):continue
                 latest=current_config(gid)
                 if not active(latest) or latest["news_channel"]!=channel_id or latest["server_id"]!=c["server_id"] or not latest["event_news" if kind=="event" else "loot_news"]:return
@@ -285,6 +298,7 @@ class GuildsyncBot(discord.Client):
                         if attachment:embed.set_image(url=None)
                         await channel.send(embed=embed,allowed_mentions=MENTIONS)
                     write("INSERT OR IGNORE INTO discord_seen VALUES (?,?,?,?)",(gid,kind,channel_id,key))
+                    sent+=1
                 finally:
                     if attachment:attachment.close()
     @tasks.loop(seconds=30)

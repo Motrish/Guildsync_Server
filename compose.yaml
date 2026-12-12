@@ -2,9 +2,17 @@ services:
   guildsync:
     build: .
     restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs: ["/tmp:rw,noexec,nosuid,nodev,size=64m"]
+    pids_limit: 128
+    mem_limit: 512m
+    cpus: 1.5
     ports:
-      - "8080:8080"
+      - "${GUILDWATCH_BIND_ADDRESS:-127.0.0.1}:8080:8080"
     environment:
+      GUILDWATCH_TRUSTED_HOSTS: ${GUILDWATCH_TRUSTED_HOSTS:-}
       GUILDSYNC_TRUST_PROXY: ${GUILDSYNC_TRUST_PROXY:-0}
     volumes:
       - calendar:/data
@@ -12,6 +20,13 @@ services:
     build: .
     profiles: ["discord"]
     restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs: ["/tmp:rw,noexec,nosuid,nodev,size=64m"]
+    pids_limit: 128
+    mem_limit: 512m
+    cpus: 1.5
     command: ["python", "discord_bot.py"]
     environment:
       DISCORD_BOT_TOKEN: ${DISCORD_BOT_TOKEN:-}

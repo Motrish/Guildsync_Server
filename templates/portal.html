@@ -31,8 +31,12 @@
 <button>{{'Anmelden' if view=='login' else 'Account erstellen'}}</button></form>
 {% if view=='login' %}<p class="muted">Noch kein Konto? <a href="{{url_for('portal.register')}}">Registrieren</a></p>{% endif %}</section>
 
+{% elif view=='mfa' %}
+<section class="form-card narrow"><h1>Administrator · Zwei-Faktor-Anmeldung</h1>{% if enroll %}<p>In deiner Authenticator-App ein zeitbasiertes Konto (SHA-1, 6 Stellen, 30 Sekunden) anlegen. Den folgenden Schlüssel manuell eingeben:</p><input readonly value="{{mfa_secret}}" aria-label="Einrichtungsschlüssel">{% endif %}<form method="post" class="stack">{{hidden_csrf()}}<label>Einmalcode<input name="code" required inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6"></label><button>Bestätigen</button></form></section>
+{% elif view=='security-audit' %}
+<section class="panel"><h1>Sicherheitsprotokoll</h1><table><thead><tr><th>Zeit</th><th>Benutzer-ID</th><th>Aktion</th><th>Gilde</th></tr></thead><tbody>{% for r in audit_rows %}<tr><td>{{r.stamp|stamp}}</td><td>{{r.actor}}</td><td>{{r.action}}</td><td>{{r.guild_id or '–'}}</td></tr>{% endfor %}</tbody></table></section>
 {% elif view=='account' %}
-<section class="form-card narrow"><h1>Mein Account</h1><p class="muted">{{user.username}}</p><form class="stack" method="post">{{hidden_csrf()}}<label>Aktuelles Passwort<input type="password" name="old" required autocomplete="current-password"></label><label>Neues Passwort<input type="password" name="password" minlength="12" maxlength="128" required autocomplete="new-password"></label><button>Passwort ändern</button></form></section>
+<section class="form-card narrow"><h1>Mein Account</h1>{% if user.admin %}<a href="{{url_for('portal.security_audit')}}">Sicherheitsprotokoll</a>{% endif %}<p class="muted">{{user.username}}</p><form class="stack" method="post">{{hidden_csrf()}}<label>Aktuelles Passwort<input type="password" name="old" required autocomplete="current-password"></label><label>Neues Passwort<input type="password" name="password" minlength="12" maxlength="128" required autocomplete="new-password"></label><button>Passwort ändern</button></form></section>
 
 {% if feeds %}<section class="panel"><h2>Meine Kalenderabonnements</h2>{% for f in feeds %}<div class="manage-row"><div><strong>{{f.character}}</strong><div class="muted">{{f.name}}</div></div><form method="post" action="{{url_for('portal.personal_revoke')}}">{{hidden_csrf()}}<input type="hidden" name="id" value="{{f.digest}}"><button class="danger">Widerrufen</button></form></div>{% endfor %}</section>{% endif %}
 {% elif view=='dashboard' %}
