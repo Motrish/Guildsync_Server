@@ -34,6 +34,7 @@ jobs:
             sleep 2
           done
           curl -fsS http://127.0.0.1:8080/health
+          if docker compose logs --no-color guildsync | grep -q 'Control server error'; then exit 1; fi
           docker compose exec -T guildsync python -c 'import os; assert os.getuid()!=0'
           test "$(docker inspect "$(docker compose ps -q guildsync)" --format '{{.HostConfig.ReadonlyRootfs}}')" = true
 
